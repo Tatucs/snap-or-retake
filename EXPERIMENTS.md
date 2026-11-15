@@ -17,11 +17,13 @@ table, marked "no", and the next step builds on the last one that did.
 
 | # | change | why I expected it to help | config | fold 0 | fold 1 | fold 2 | fold 3 | out-of-fold | kept? |
 |---|---|---|---|---|---|---|---|---|---|
-| 0 | the reference, your own run (about 0.194) | | `configs/reference.yaml` | | | | | | yes |
-| 1 | | | | | | | | | |
-| 2 | | | | | | | | | |
-| 3 | | | | | | | | | |
-| 4 | | | | | | | | | |
+| 0 | the reference run | | `configs/reference.yaml` | 0.1788 | 0.1821 | 0.2236 | 0.1745 | 0.1958 | yes |
+| 1 | reference with lr=1e-3 | 2e-3 may be too high: a lower LR might give a more stable training | `configs/reference_lr1e-3.yaml` | 0.1791 | 0.1890 | 0.2340 | 0.1821 | 0.1993 | no |
+| 2 | stem stride 4 → 2 | stride 2 keeps twice the resolution compared to stride 4, so the model could derive more information from it | `configs/reference_stride2.yaml` | 0.1718 | 0.1777 | 0.2213 | 0.1770 | 0.1902 | yes |
+| 3 | stride 2 + doubled widths [8,16,32,64] → [16,32,64,128] | the same number of parameters might be too few to use the extra detail from stride 2; more channels give more capacity | `configs/reference_doubled_widths.yaml` | 0.1724 | 0.1761 | 0.2383 | 0.1724 | 0.1947 | no |
+| 4 | stride 2 + extra block [8,16,32,64] → [8,16,32,64,128] | stride 2 made the model see smaller regions; one more block makes them bigger again | `configs/reference_stride2_5blocks.yaml` | 0.1637 | 0.1715 | 0.2220 | 0.1637 | 0.1840 | yes |
+| 5 | | | | | | | | | |
+| 6 | | | | | | | | | |
 
 **Selected submission:** step __, `submissions/<file>.csv`, public RMSE ____,
 checkpoint `<path or link>`.
