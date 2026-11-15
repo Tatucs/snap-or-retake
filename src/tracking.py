@@ -52,10 +52,10 @@ def start(cfg: dict, name: str, group: str, job_type: str):
             return None
 
 
-def log(row: dict) -> None:
-    """One epoch's numbers, with the epoch as the step."""
+def log(row: dict, step: int | None = None) -> None:
+    """One epoch's numbers, with the epoch as the step (or `step`, e.g. the range test's batch)."""
     if wandb.run is not None:
-        wandb.log(row, step=row["epoch"])
+        wandb.log(row, step=row["epoch"] if step is None else step)
 
 
 def finish(summary: dict | None = None) -> None:

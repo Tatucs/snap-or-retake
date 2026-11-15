@@ -60,6 +60,62 @@ def pixel_stats(ds: Photos, n: int = 200) -> tuple[float, float]:
     return float(x.mean()), float(x.std())
 
 
+# Steps 2-4 of a run, shared with scripts/lr_range_test.py so the range test
+# measures exactly the data, network and optimiser groups that training uses.
+# Call them after seed_everything and in this order (folds, loader, network):
+# that order fixes which random numbers each step draws.
+
+def split_folds(cfg: dict, fold: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The training and validation rows of one run: `fold` is a fold number or 'all'.
+
+    Every unit of `group_strict` lands whole in one fold, so no page and no
+    layout is on both sides of the split. The assignment is deterministic: the
+    same train.csv gives the same folds on every machine, which is what makes
+    fold scores comparable between your runs.
+    """
+    df = train_table(cfg)
+    df["fold"] = assign_folds(df, cfg["split"]["column"], cfg["split"]["n_folds"])
+    if fold == "all":
+        return df, df.iloc[:0]                      # everything trains, nothing validates
+    k = int(fold)
+    return df[df["fold"] != k], df[df["fold"] == k]
+
+
+def make_loader(cfg: dict, rows: pd.DataFrame, augment: bool) -> DataLoader:
+    """A loader over the 1024 px copies written by prepare.py (run it first).
+
+    The photographs are letterboxed to image_size grey squares. Only the
+    training loader augments and shuffles; it also drops the last, smaller
+    batch, so that every step's gradient is averaged over the same number of
+    photographs. The generator seeds the shuffling, worker_init the
+    augmentation in each worker process.
+    """
+    d, t = cfg["data"], cfg["train"]
+    ds = Photos([cache_path(cfg, "train", i) for i in rows["image_id"]], rows[TARGET],
+                size=d["image_size"], augment=augment, max_shift=t["max_shift"])
+    g = torch.Generator().manual_seed(cfg["seed"])
+    return DataLoader(ds, batch_size=t["batch_size"], shuffle=augment, drop_last=augment,
+                      num_workers=t["num_workers"], pin_memory=True, generator=g,
+                      worker_init_fn=worker_init, persistent_workers=t["num_workers"] > 0)
+
+
+def build_network(cfg: dict, tr: pd.DataFrame, dev: torch.device) -> torch.nn.Module:
+    """The untrained network for training rows `tr`, on device `dev`.
+
+    `prior` sets the output bias so that the untrained network already predicts
+    the training mean. The input statistics are measured on the training
+    photographs of this run only (never on the validation fold) and stored
+    inside the model, so they travel with the checkpoint and predict.py
+    applies exactly the same standardisation.
+    """
+    model = build_model(cfg, prior=float(tr[TARGET].mean()))
+    mean, std = pixel_stats(Photos([cache_path(cfg, "train", i) for i in tr["image_id"]],
+                                   size=cfg["data"]["image_size"]))
+    model.in_mean.fill_(mean)
+    model.in_std.fill_(std)
+    return model.to(dev)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Train the reference model")
     ap.add_argument("--fold", required=True, help="a fold number to validate on, or 'all'")
@@ -81,52 +137,26 @@ def main() -> None:
     # Weights & Biases, before the seed is set: whatever the logging does, it
     # cannot change a random number the training draws. The --out folder is
     # the group, so the four fold runs of one experiment sit together.
-    tracking.start({**cfg, "fold": a.fold, "out": a.out}, name, group=Path(a.out).name,
+    # The W&B run name is prefixed with the --out folder (e.g. lr1e-3/smallcnn_768_fold0_seed42),
+    # so runs of different experiments are told apart; the files on disk keep `name`.
+    tracking.start({**cfg, "fold": a.fold, "out": a.out, "config_file": a.config},
+                   f"{Path(a.out).name}/{name}", group=Path(a.out).name,
                    job_type="all" if a.fold == "all" else "fold")
     seed_everything(cfg["seed"])
 
-    # --- 2. Folds. Every unit of `group_strict` lands whole in one fold, so no
-    # page and no layout is on both sides of the split. The assignment is
-    # deterministic: the same train.csv gives the same folds on every machine,
-    # which is what makes fold scores comparable between your runs.
-    df = train_table(cfg)
-    df["fold"] = assign_folds(df, cfg["split"]["column"], cfg["split"]["n_folds"])
-    if a.fold == "all":
-        tr, va = df, df.iloc[:0]                    # everything trains, nothing validates
-    else:
-        k = int(a.fold)
-        tr, va = df[df["fold"] != k], df[df["fold"] == k]
+    # --- 2. Folds (split_folds): grouped by `group_strict`, deterministic.
+    tr, va = split_folds(cfg, a.fold)
     print(f"{name}: {len(tr)} training photographs, {len(va)} validation")
 
-    # --- 3. Data loaders. They read the 1024 px copies written by prepare.py
-    # (run it first) and letterbox them to image_size grey squares. Only the
-    # training loader augments and shuffles; it also drops the last, smaller
-    # batch, so that every step's gradient is averaged over the same number of
-    # photographs. The generator seeds the shuffling, worker_init the
-    # augmentation in each worker process.
-    def loader(rows, augment):
-        ds = Photos([cache_path(cfg, "train", i) for i in rows["image_id"]], rows[TARGET],
-                    size=d["image_size"], augment=augment, max_shift=t["max_shift"])
-        g = torch.Generator().manual_seed(cfg["seed"])
-        return DataLoader(ds, batch_size=t["batch_size"], shuffle=augment, drop_last=augment,
-                          num_workers=t["num_workers"], pin_memory=True, generator=g,
-                          worker_init_fn=worker_init, persistent_workers=t["num_workers"] > 0)
+    # --- 3. Data loaders (make_loader): only the training loader augments,
+    # shuffles and drops the last, smaller batch.
+    train_dl = make_loader(cfg, tr, augment=True)
+    val_dl = make_loader(cfg, va, augment=False) if len(va) else None
 
-    train_dl = loader(tr, augment=True)
-    val_dl = loader(va, augment=False) if len(va) else None
-
-    # --- 4. The network. `prior` sets the output bias so that the untrained
-    # network already predicts the training mean. The input statistics are
-    # measured on the training photographs of this run only (never on the
-    # validation fold) and stored inside the model, so they travel with the
-    # checkpoint and predict.py applies exactly the same standardisation.
+    # --- 4. The network (build_network): output bias at the training mean,
+    # input statistics from this run's training photographs only.
     dev = device()
-    model = build_model(cfg, prior=float(tr[TARGET].mean()))
-    mean, std = pixel_stats(Photos([cache_path(cfg, "train", i) for i in tr["image_id"]],
-                                   size=d["image_size"]))
-    model.in_mean.fill_(mean)
-    model.in_std.fill_(std)
-    model.to(dev)
+    model = build_network(cfg, tr, dev)
 
     # --- 5. Optimiser and schedule. AdamW with decoupled weight decay; the
     # scheduler is stepped after every batch, so `total` counts batches.
