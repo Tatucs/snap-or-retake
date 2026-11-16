@@ -1,4 +1,5 @@
-"""The network: lab 4's SmallCNN, how the config builds it, and how a checkpoint gives it back.
+"""The networks (lab 4's SmallCNN, a pretrained ResNet-18), how the config builds one,
+and how a checkpoint gives it back.
 
 The network returns a logit. Turning that into a usability prediction is the
 job of src/loss.py, so that the loss and the prediction can never disagree.
@@ -64,14 +65,67 @@ class SmallCNN(nn.Module):
         return self.head(self.drop(f)).squeeze(1)
 
 
-def build_model(cfg: dict, prior: float = 0.5) -> SmallCNN:
+class ResNet18Reg(nn.Module):
+    """torchvision's ResNet-18 as a one-logit regressor on grey pages.
+
+    conv1 takes one channel: its ImageNet weights are summed over RGB, which on
+    a grey page gives the same response as copying the grey channel three
+    times. The classifier is replaced by the same head as SmallCNN: average
+    and maximum pooling concatenated (512 + 512) into one logit, with tiny
+    weights and the bias at logit(prior).
+
+    The input buffers default to the ImageNet statistics in grey (mean of the
+    RGB means and stds), the range the pretrained filters were trained on.
+    """
+
+    IMAGENET_GREY_MEAN = 0.449
+    IMAGENET_GREY_STD = 0.226
+
+    def __init__(self, pretrained: bool = True, dropout: float = 0.0, prior: float = 0.5):
+        super().__init__()
+        from torchvision.models import ResNet18_Weights, resnet18
+
+        net = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1 if pretrained else None)
+        conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
+        with torch.no_grad():
+            conv1.weight.copy_(net.conv1.weight.sum(dim=1, keepdim=True))
+        self.features = nn.Sequential(conv1, net.bn1, net.relu, net.maxpool,
+                                      net.layer1, net.layer2, net.layer3, net.layer4)
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Linear(2 * 512, 1)
+        self.register_buffer("in_mean", torch.tensor(self.IMAGENET_GREY_MEAN))
+        self.register_buffer("in_std", torch.tensor(self.IMAGENET_GREY_STD))
+        # Pretrained filters expect the ImageNet range: train.py and sanity.py
+        # leave these buffers alone instead of filling in the training-pixel stats.
+        self.fixed_input_stats = pretrained
+
+        p = min(max(float(prior), 1e-3), 1 - 1e-3)
+        nn.init.normal_(self.head.weight, std=1e-3)
+        nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        f = self.features((x - self.in_mean) / self.in_std)
+        f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
+        return self.head(self.drop(f)).squeeze(1)
+
+
+def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -> nn.Module:
+    """The network the config describes. `pretrained=None` follows the config;
+    load_checkpoint passes False, because the weights come from the checkpoint
+    and prediction must not touch the network."""
     m = cfg["model"]
-    return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior)
+    arch = m.get("arch", "smallcnn")      # old configs have no arch key: they are all SmallCNN
+    if arch == "smallcnn":
+        return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior)
+    if arch == "resnet18":
+        use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
+        return ResNet18Reg(use_pretrained, m.get("dropout", 0.0), prior)
+    raise ValueError(f"unknown model.arch: {arch!r}")
 
 
 def load_checkpoint(path: str | Path) -> tuple[nn.Module, dict]:
     ck = torch.load(path, map_location="cpu", weights_only=False)
     cfg = ck["config"]
-    model = build_model(cfg)
+    model = build_model(cfg, pretrained=False)
     model.load_state_dict(ck["state_dict"])
     return model, cfg
