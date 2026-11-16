@@ -185,7 +185,12 @@ def main() -> None:
     # --- 5. Optimiser and schedule. AdamW with decoupled weight decay; the
     # scheduler is stepped after every optimiser step, so `total` counts
     # steps (full batches), whatever the micro-batch size.
-    opt = torch.optim.AdamW(param_groups(model, t["weight_decay"]), lr=t["lr"])
+    # train.lr is the head's peak rate; train.backbone_lr (optional, missing
+    # means the same as train.lr) is the backbone's (L6 parameter groups).
+    opt = torch.optim.AdamW(param_groups(model, t["weight_decay"], t["lr"], t.get("backbone_lr")),
+                            lr=t["lr"])
+    if t.get("backbone_lr") is not None:
+        print(f"learning rates: head {t['lr']:.1e}, backbone {t['backbone_lr']:.1e}")
     total = t["epochs"] * steps
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_at(s, total, t["warmup"]))
 
@@ -224,7 +229,8 @@ def main() -> None:
         if val_dl is not None:
             row["val_rmse"] = rmse(va[TARGET], predict(model, val_dl, t["amp"]))
         log.append(row)
-        tracking.log({**row, "lr": sched.get_last_lr()[0]})
+        lrs = {g["name"]: g["lr"] for g in opt.param_groups}
+        tracking.log({**row, "lr": lrs["head"], "lr_backbone": lrs.get("backbone", lrs["head"])})
         print("  " + "  ".join(f"{k} {v:.4f}" if isinstance(v, float) else f"{k} {v}"
                                for k, v in row.items()), flush=True)
 

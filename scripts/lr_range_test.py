@@ -34,6 +34,10 @@ size, the image size, the weight decay or the network.
 still one config batch, built from batch_size / N micro-batches whose losses
 are divided by their number. Use the same value as the training run, because
 BatchNorm sees the micro-batches.
+
+With train.backbone_lr in the config, the swept rate is the head's and the
+backbone moves with it at the config's ratio backbone_lr / lr, so the
+suggestion is again the peak train.lr; scale backbone_lr by the same factor.
 """
 from __future__ import annotations
 
@@ -73,7 +77,11 @@ def range_test(cfg: dict, fold: str, lr_min: float, lr_max: float, steps: int,
     per_epoch = len(tr) // t["batch_size"]
     dev = device()
     model = build_network(cfg, tr, dev)
-    opt = torch.optim.AdamW(param_groups(model, t["weight_decay"]), lr=lr_min)
+    # The swept rate is the head's (train.lr); the backbone keeps the config's
+    # ratio train.backbone_lr / train.lr (1 when the key is missing).
+    opt = torch.optim.AdamW(param_groups(model, t["weight_decay"], t["lr"], t.get("backbone_lr")),
+                            lr=t["lr"])
+    scale = {id(g): g["lr"] / t["lr"] for g in opt.param_groups}
     print(f"range test: {len(tr)} training photographs, {per_epoch} batches per epoch, "
           f"lr {lr_min:.0e} -> {lr_max:.0e} in {steps} steps")
     if accum > 1:
@@ -85,7 +93,7 @@ def range_test(cfg: dict, fold: str, lr_min: float, lr_max: float, steps: int,
     for i in range(steps):
         lr = lr_min * (lr_max / lr_min) ** (i / (steps - 1))
         for g in opt.param_groups:
-            g["lr"] = lr
+            g["lr"] = lr * scale[id(g)]
         if in_epoch == per_epoch:                   # more steps than one epoch: start a new pass
             batches, in_epoch = iter(train_dl), 0
         in_epoch += 1
