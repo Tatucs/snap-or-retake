@@ -29,6 +29,11 @@ lr_range_fold<k>.png (the curve). Logged to W&B in the --out folder's group
 with job_type lr_range_test. Nothing it writes matches *_val.csv or *_fold?_*.pt,
 so oof.py and src.predict are not affected. Rerun it when you change the batch
 size, the image size, the weight decay or the network.
+
+--micro-batch N accumulates gradients exactly as src/train.py does: one step is
+still one config batch, built from batch_size / N micro-batches whose losses
+are divided by their number. Use the same value as the training run, because
+BatchNorm sees the micro-batches.
 """
 from __future__ import annotations
 
@@ -55,42 +60,51 @@ BELOW_MIN = 3.0
 
 
 def range_test(cfg: dict, fold: str, lr_min: float, lr_max: float, steps: int,
-               beta: float = 0.98) -> tuple[pd.DataFrame, float]:
+               beta: float = 0.98, micro: int | None = None) -> tuple[pd.DataFrame, float]:
     """Run the test; returns the curve and the suggested learning rate (the smoothed minimum's / BELOW_MIN)."""
     t = cfg["train"]
+    micro = micro or t["batch_size"]
+    accum = t["batch_size"] // micro
     seed_everything(cfg["seed"])
     tr, _ = split_folds(cfg, fold)
-    train_dl = make_loader(cfg, tr, augment=True)
+    train_dl = make_loader(cfg, tr, augment=True, batch_size=micro)
+    # Steps per epoch as in src/train.py: full batches only, leftover
+    # micro-batches of a pass are dropped.
+    per_epoch = len(tr) // t["batch_size"]
     dev = device()
     model = build_network(cfg, tr, dev)
     opt = torch.optim.AdamW(param_groups(model, t["weight_decay"]), lr=lr_min)
-    print(f"range test: {len(tr)} training photographs, {len(train_dl)} batches per epoch, "
+    print(f"range test: {len(tr)} training photographs, {per_epoch} batches per epoch, "
           f"lr {lr_min:.0e} -> {lr_max:.0e} in {steps} steps")
+    if accum > 1:
+        print(f"gradient accumulation: {accum} micro-batches of {micro} per step")
 
     rows, smooth, best = [], 0.0, float("inf")
-    batches = iter(train_dl)
+    batches, in_epoch = iter(train_dl), 0
     model.train()
     for i in range(steps):
         lr = lr_min * (lr_max / lr_min) ** (i / (steps - 1))
         for g in opt.param_groups:
             g["lr"] = lr
-        try:
-            x, y = next(batches)
-        except StopIteration:                       # more steps than one epoch: start a new pass
-            batches = iter(train_dl)
-            x, y = next(batches)
-        x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
+        if in_epoch == per_epoch:                   # more steps than one epoch: start a new pass
+            batches, in_epoch = iter(train_dl), 0
+        in_epoch += 1
         # The same step as src/train.py: forward under autocast, loss in full
-        # precision, clip at norm 1.
-        with autocast(dev, t["amp"]):
-            logit = model(x)
-        loss = loss_fn(logit, y)
+        # precision, each micro-batch's loss divided by `accum` so that the
+        # summed gradient is the batch mean, clip at norm 1.
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        value = 0.0
+        for _ in range(accum):
+            x, y = next(batches)
+            x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
+            with autocast(dev, t["amp"]):
+                logit = model(x)
+            loss = loss_fn(logit, y)
+            (loss / accum).backward()
+            value += loss.item() / accum
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         # Exponential moving average with bias correction, as in lab 4.
-        value = loss.item()
         smooth = beta * smooth + (1 - beta) * value
         s = smooth / (1 - beta ** (i + 1))
         rows.append({"step": i, "lr": lr, "loss": value, "smoothed": s})
@@ -135,16 +149,23 @@ def main() -> None:
     ap.add_argument("--lr-max", type=float, default=1.0)
     ap.add_argument("--steps", type=int, default=400)
     ap.add_argument("--smooth", type=float, default=0.98, help="moving-average factor of the loss")
+    ap.add_argument("--micro-batch", type=int, default=None,
+                    help="accumulate gradients over micro-batches of this size, as in src/train.py "
+                         "(default: no accumulation)")
     a = ap.parse_args()
 
     cfg = load_config(a.config) if a.config else load_config()
+    bs = cfg["train"]["batch_size"]
+    if a.micro_batch is not None and (a.micro_batch < 1 or bs % a.micro_batch):
+        ap.error(f"--micro-batch {a.micro_batch} must be a positive divisor of batch_size {bs}")
+    cfg["train"]["micro_batch"] = a.micro_batch or bs
     out = Path(a.out)
     name = f"lr_range_fold{a.fold}"
     # W&B before the seed is set, as in src/train.py.
     tracking.start({**cfg, "fold": a.fold, "out": a.out, "config_file": a.config,
                     "lr_min": a.lr_min, "lr_max": a.lr_max, "steps": a.steps, "smooth": a.smooth},
                    f"{out.name}/{name}", group=out.name, job_type="lr_range_test")
-    curve, suggestion = range_test(cfg, a.fold, a.lr_min, a.lr_max, a.steps, a.smooth)
+    curve, suggestion = range_test(cfg, a.fold, a.lr_min, a.lr_max, a.steps, a.smooth, a.micro_batch)
 
     out.mkdir(parents=True, exist_ok=True)
     curve.to_csv(out / f"{name}.csv", index=False)
