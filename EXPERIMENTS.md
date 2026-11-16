@@ -26,6 +26,7 @@ table, marked "no", and the next step builds on the last one that did.
 | 6 | ResNet18, image size 768 → 1024 | with more input resolution the network gets more information, so it could extract more infromation from it; it might help with edge cases; same lr 1.8e-4, effective batch 32 (micro-batch 8 × 4 gradient accumulation) | `configs/resnet18_1024.yaml` | 0.1259 | 0.1335 | 0.1444 | 0.1228 | 0.1320 | yes |
 | 7 | backbone lr 1.8e-4 → 6e-5 (head stays 1.8e-4) | validation jumped around while the lr was at its peak, it might be too high for fine-tuning the pretrained backbone; a lower lr for fine-tuning the backbone aligns with what we learnt in Lecture 6; the backbone should adapt without drifting far from its pretrained features | `configs/resnet18_1024_bblr.yaml` | 0.1302 | 0.1423 | 0.1456 | 0.1318 | 0.1376 | no |
 | 8 | step 6 with epochs 12 → 18 | in step 6 the validation RMSE was still falling at epochs 10–12 on 3 of 4 folds; a longer cosine also spends more steps at a low lr, where the mid-training jumps settle | `configs/resnet18_1024_ep18.yaml` | 0.1249 | 0.1417 | 0.1431 | 0.1252 | 0.1337 | no |
+| 9 | step 6 with head dropout 0.0 → 0.2 | train RMSE ~0.07 vs validation ~0.13, and 18 epochs only widened the gap (step 8): the model overfits, so it needs regularisation, not more training | `configs/resnet18_1024_drop02.yaml` | 0.1255 | 0.1385 | 0.1379 | 0.1296 | 0.1329 | no |
 
 **Selected submission:** step __, `submissions/<file>.csv`, public RMSE ____,
 checkpoint `<path or link>`.
