@@ -24,7 +24,7 @@ table, marked "no", and the next step builds on the last one that did.
 | 4 | stride 2 + extra block [8,16,32,64] → [8,16,32,64,128] | stride 2 made the model see smaller regions; one more block makes them bigger again | `configs/reference_stride2_5blocks.yaml` | 0.1637 | 0.1715 | 0.2220 | 0.1637 | 0.1840 | yes |
 | 5 | ResNet18 architecture | the data is too small to learn good features from scratch; a pretrained network already learnt general features; fine-tuning it should lead to better performance then training a model from scratch; lr chosen with lr range test (minimum 5.3e-4 / 3 = 1.8e-4) | `configs/resnet18.yaml` | 0.1339 | 0.1329 | 0.1408 | 0.1270 | 0.1337 | yes |
 | 6 | ResNet18, image size 768 → 1024 | with more input resolution the network gets more information, so it could extract more infromation from it; it might help with edge cases; same lr 1.8e-4, effective batch 32 (micro-batch 8 × 4 gradient accumulation) | `configs/resnet18_1024.yaml` | 0.1259 | 0.1335 | 0.1444 | 0.1228 | 0.1320 | yes |
-| 7 | | | | | | | | | |
+| 7 | backbone lr 1.8e-4 → 6e-5 (head stays 1.8e-4) | validation jumped around while the lr was at its peak, it might be too high for fine-tuning the pretrained backbone; a lower lr for fine-tuning the backbone aligns with what we learnt in Lecture 6; the backbone should adapt without drifting far from its pretrained features | `configs/resnet18_1024_bblr.yaml` | 0.1302 | 0.1423 | 0.1456 | 0.1318 | 0.1376 | no |
 
 **Selected submission:** step __, `submissions/<file>.csv`, public RMSE ____,
 checkpoint `<path or link>`.
