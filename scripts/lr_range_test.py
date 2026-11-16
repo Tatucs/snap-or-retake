@@ -14,9 +14,10 @@ is not clearly below the starting loss.
 
 The learning rate rises exponentially from --lr-min to --lr-max, one batch per
 step, and the loss is recorded. The loss falls once the rate is large enough
-to learn and rises once it is too large; the test stops if it explodes. A
-common rule takes a tenth of the rate at the bottom of the smoothed curve: the
-suggestion printed at the end. It is the peak `train.lr` of the config (the value after
+to learn and rises once it is too large; the test stops if it explodes. The
+minimum itself is already at the edge of instability, so the suggestion printed
+at the end is a point well inside the steep descent, 3x below the rate at the
+bottom of the smoothed curve (L5; docs/practical_training_guide.md). It is the peak `train.lr` of the config (the value after
 warmup); confirm it with the out-of-fold RMSE of two or three candidates.
 
 Data, network, loss, AdamW groups, mixed precision and gradient clipping are
@@ -49,9 +50,13 @@ from src.optim import param_groups  # noqa: E402
 from src.train import build_network, make_loader, split_folds  # noqa: E402
 
 
+# L5: "about 3x below the minimum (e.g. minimum near 3e-3, choose 1e-3)".
+BELOW_MIN = 3.0
+
+
 def range_test(cfg: dict, fold: str, lr_min: float, lr_max: float, steps: int,
                beta: float = 0.98) -> tuple[pd.DataFrame, float]:
-    """Run the test; returns the curve and the suggested learning rate (a tenth of the smoothed minimum)."""
+    """Run the test; returns the curve and the suggested learning rate (the smoothed minimum's / BELOW_MIN)."""
     t = cfg["train"]
     seed_everything(cfg["seed"])
     tr, _ = split_folds(cfg, fold)
@@ -105,7 +110,7 @@ def range_test(cfg: dict, fold: str, lr_min: float, lr_max: float, steps: int,
     if bottom > 0.95 * start:
         print("  WARNING: the curve is nearly flat (lowest < 5% below the start): the suggestion is noise. "
               "Try more --steps or a larger --smooth.")
-    return curve, float(curve.loc[i_min, "lr"] / 10)
+    return curve, float(curve.loc[i_min, "lr"] / BELOW_MIN)
 
 
 def plot(curve: pd.DataFrame, suggestion: float, config_lr: float, path: Path, title: str) -> None:
