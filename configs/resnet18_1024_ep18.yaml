@@ -1,0 +1,29 @@
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: 1024               # long side of the resized copies
+  image_size: 1024               # the network sees a grey square of this size, page letterboxed
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: resnet18                 # missing key means smallcnn, so old configs and checkpoints still build
+  pretrained: true               # torchvision ImageNet weights; only training downloads them
+  dropout: 0.0
+
+train:
+  epochs: 18
+  batch_size: 32
+  lr: 1.8e-04
+  weight_decay: 0.05             # AdamW, on weights only; biases and norms get none
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: true                      # bfloat16 on a GPU that supports it, ignored elsewhere
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off
