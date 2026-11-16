@@ -22,7 +22,7 @@ table, marked "no", and the next step builds on the last one that did.
 | 2 | stem stride 4 → 2 | stride 2 keeps twice the resolution compared to stride 4, so the model could derive more information from it | `configs/reference_stride2.yaml` | 0.1718 | 0.1777 | 0.2213 | 0.1770 | 0.1902 | yes |
 | 3 | stride 2 + doubled widths [8,16,32,64] → [16,32,64,128] | the same number of parameters might be too few to use the extra detail from stride 2; more channels give more capacity | `configs/reference_doubled_widths.yaml` | 0.1724 | 0.1761 | 0.2383 | 0.1724 | 0.1947 | no |
 | 4 | stride 2 + extra block [8,16,32,64] → [8,16,32,64,128] | stride 2 made the model see smaller regions; one more block makes them bigger again | `configs/reference_stride2_5blocks.yaml` | 0.1637 | 0.1715 | 0.2220 | 0.1637 | 0.1840 | yes |
-| 5 | | | | | | | | | |
+| 5 | ResNet18 architecture | the data is too small to learn good features from scratch; a pretrained network already learnt general features; fine-tuning it should lead to better performance then training a model from scratch; lr chosen with lr range test (minimum 5.3e-4 / 3 = 1.8e-4) | `configs/resnet18.yaml` | 0.1339 | 0.1329 | 0.1408 | 0.1270 | 0.1337 | yes |
 | 6 | | | | | | | | | |
 
 **Selected submission:** step __, `submissions/<file>.csv`, public RMSE ____,
