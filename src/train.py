@@ -30,6 +30,7 @@ This file only puts the pieces together, each in a file of its own:
 from __future__ import annotations
 
 import argparse
+import itertools
 import math
 import time
 from pathlib import Path
@@ -81,20 +82,23 @@ def split_folds(cfg: dict, fold: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     return df[df["fold"] != k], df[df["fold"] == k]
 
 
-def make_loader(cfg: dict, rows: pd.DataFrame, augment: bool) -> DataLoader:
+def make_loader(cfg: dict, rows: pd.DataFrame, augment: bool,
+                batch_size: int | None = None) -> DataLoader:
     """A loader over the 1024 px copies written by prepare.py (run it first).
 
     The photographs are letterboxed to image_size grey squares. Only the
     training loader augments and shuffles; it also drops the last, smaller
     batch, so that every step's gradient is averaged over the same number of
     photographs. The generator seeds the shuffling, worker_init the
-    augmentation in each worker process.
+    augmentation in each worker process. `batch_size` overrides the config's,
+    for micro-batches (gradient accumulation); the shuffled order does not
+    depend on it, so the photographs arrive in the same sequence either way.
     """
     d, t = cfg["data"], cfg["train"]
     ds = Photos([cache_path(cfg, "train", i) for i in rows["image_id"]], rows[TARGET],
                 size=d["image_size"], augment=augment, max_shift=t["max_shift"])
     g = torch.Generator().manual_seed(cfg["seed"])
-    return DataLoader(ds, batch_size=t["batch_size"], shuffle=augment, drop_last=augment,
+    return DataLoader(ds, batch_size=batch_size or t["batch_size"], shuffle=augment, drop_last=augment,
                       num_workers=t["num_workers"], pin_memory=True, generator=g,
                       worker_init_fn=worker_init, persistent_workers=t["num_workers"] > 0)
 
@@ -123,6 +127,10 @@ def main() -> None:
     ap.add_argument("--config", default=None)
     ap.add_argument("--seed", type=int, default=None, help="overrides the config's seed")
     ap.add_argument("--out", default="models/reference")
+    ap.add_argument("--micro-batch", type=int, default=None,
+                    help="split each batch into micro-batches of this size and accumulate "
+                         "their gradients, for a GPU too small for the whole batch "
+                         "(default: no accumulation)")
     a = ap.parse_args()
 
     # --- 1. Config and seed. Every number that changes the result comes from
@@ -132,6 +140,15 @@ def main() -> None:
     if a.seed is not None:
         cfg["seed"] = a.seed
     d, t = cfg["data"], cfg["train"]
+    # Gradient accumulation is a hardware choice, not an experiment setting:
+    # the config's batch_size stays the effective batch, and the optimiser
+    # makes the same steps on the same photographs. The one difference is that
+    # BatchNorm sees micro-batches, so the size used is stored with the run.
+    micro = a.micro_batch or t["batch_size"]
+    if micro < 1 or t["batch_size"] % micro:
+        ap.error(f"--micro-batch {micro} must divide batch_size {t['batch_size']}")
+    accum = t["batch_size"] // micro
+    t["micro_batch"] = micro
     # The run's name ends up in every file it writes; keep it unique if you
     # change something that is not in it (or pass another --out).
     arch = cfg["model"].get("arch", "smallcnn")
@@ -152,8 +169,13 @@ def main() -> None:
 
     # --- 3. Data loaders (make_loader): only the training loader augments,
     # shuffles and drops the last, smaller batch.
-    train_dl = make_loader(cfg, tr, augment=True)
-    val_dl = make_loader(cfg, va, augment=False) if len(va) else None
+    train_dl = make_loader(cfg, tr, augment=True, batch_size=micro)
+    val_dl = make_loader(cfg, va, augment=False, batch_size=micro) if len(va) else None
+    # Optimiser steps per epoch: as many full batches as without accumulation
+    # (the leftover micro-batches of an epoch are dropped, as the last batch was).
+    steps = len(tr) // t["batch_size"]
+    if accum > 1:
+        print(f"gradient accumulation: {accum} micro-batches of {micro} per step")
 
     # --- 4. The network (build_network): output bias at the training mean,
     # input statistics from this run's training photographs only.
@@ -161,17 +183,21 @@ def main() -> None:
     model = build_network(cfg, tr, dev)
 
     # --- 5. Optimiser and schedule. AdamW with decoupled weight decay; the
-    # scheduler is stepped after every batch, so `total` counts batches.
+    # scheduler is stepped after every optimiser step, so `total` counts
+    # steps (full batches), whatever the micro-batch size.
     opt = torch.optim.AdamW(param_groups(model, t["weight_decay"]), lr=t["lr"])
-    total = t["epochs"] * len(train_dl)
+    total = t["epochs"] * steps
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_at(s, total, t["warmup"]))
 
     log = []
     for epoch in range(1, t["epochs"] + 1):
         model.train()                               # BatchNorm uses batch statistics
         start, losses = time.time(), []
-        for x, y in train_dl:
+        micro_batches = itertools.islice(train_dl, steps * accum)
+        for i, (x, y) in enumerate(micro_batches):
             x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
+            if i % accum == 0:
+                opt.zero_grad(set_to_none=True)
             # The forward pass in bfloat16 where the GPU supports it (faster,
             # half the memory); the loss in full precision.
             with autocast(dev, t["amp"]):
@@ -179,14 +205,17 @@ def main() -> None:
             # MSE on the sigmoid of the logit (src/loss.py): the prediction
             # stays in [0, 1] like the label, the loss is the square of the metric.
             loss = loss_fn(logit, y)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
+            # Divided by `accum`, the summed micro-batch gradients are the mean
+            # over the whole batch, as without accumulation: same learning rate.
+            (loss / accum).backward()
+            losses.append(loss.item())
+            if (i + 1) % accum:
+                continue                            # keep accumulating
             # Clipping the gradient norm at 1 stops a single bad batch from
             # making a huge step; in a normal step it does nothing.
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
-            losses.append(loss.item())
         # train_rmse is measured on augmented photographs while the weights were
         # still changing, so it is only a rough guide; val_rmse (fold runs) is
         # computed after the epoch on every photograph of the held-out fold.
