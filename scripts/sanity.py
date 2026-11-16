@@ -54,8 +54,9 @@ def one_batch(cfg: dict, n: int) -> tuple[torch.Tensor, torch.Tensor, float]:
 def fresh(cfg: dict, prior: float, x: torch.Tensor, dev: torch.device) -> torch.nn.Module:
     """A new network as train.py builds it: output bias at the training mean, input standardised."""
     model = build_model(cfg, prior=prior)
-    model.in_mean.fill_(float(x.mean()))
-    model.in_std.fill_(float(x.std()))
+    if not getattr(model, "fixed_input_stats", False):   # pretrained nets keep the ImageNet stats
+        model.in_mean.fill_(float(x.mean()))
+        model.in_std.fill_(float(x.std()))
     return model.to(dev)
 
 
@@ -80,11 +81,13 @@ def main() -> None:
     ap.add_argument("--config", default=None)
     ap.add_argument("--n", type=int, default=16, help="photographs in the batch")
     ap.add_argument("--steps", type=int, default=100, help="steps of the overfitting check")
-    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--lr", type=float, default=None,
+                    help="learning rate of the overfitting check (default: the config's train.lr)")
     a = ap.parse_args()
 
     cfg = load_config(a.config) if a.config else load_config()
     amp = cfg["train"]["amp"]
+    lr = a.lr if a.lr is not None else float(cfg["train"]["lr"])
     dev = device()
     seed_everything(cfg["seed"])
     x, y, prior = one_batch(cfg, a.n)
@@ -115,16 +118,16 @@ def main() -> None:
 
     # 3. Overfit one batch.
     start = time.time()
-    losses = train_steps(model, x, y, a.steps, a.lr, amp, dev)
+    losses = train_steps(model, x, y, a.steps, lr, amp, dev)
     report(losses[-1] < 1e-3, "overfit one batch",
-           f"loss {losses[0]:.4f} -> {losses[-1]:.5f} in {a.steps} steps, {time.time() - start:.0f} s "
+           f"loss {losses[0]:.4f} -> {losses[-1]:.5f} in {a.steps} steps at lr {lr:g}, {time.time() - start:.0f} s "
            f"(should end below 0.001)")
 
     # 4. The same seed twice: five steps each, from the same seed.
     runs = []
     for _ in range(2):
         seed_everything(cfg["seed"])
-        runs.append(train_steps(fresh(cfg, prior, x, dev), x, y, 5, a.lr, amp, dev))
+        runs.append(train_steps(fresh(cfg, prior, x, dev), x, y, 5, lr, amp, dev))
     gap = float(np.max(np.abs(np.subtract(*runs))))
     tol = 1e-6 if dev.type == "cpu" else 1e-4     # a GPU may add up in a different order between runs
     report(gap <= tol, "the same seed twice", f"largest difference of the losses {gap:.2e} (tolerance {tol:.0e})")
