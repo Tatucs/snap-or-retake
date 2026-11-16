@@ -144,9 +144,9 @@ def main() -> None:
     # the config's batch_size stays the effective batch, and the optimiser
     # makes the same steps on the same photographs. The one difference is that
     # BatchNorm sees micro-batches, so the size used is stored with the run.
-    micro = a.micro_batch or t["batch_size"]
+    micro = t["batch_size"] if a.micro_batch is None else a.micro_batch
     if micro < 1 or t["batch_size"] % micro:
-        ap.error(f"--micro-batch {micro} must divide batch_size {t['batch_size']}")
+        ap.error(f"--micro-batch {micro} must be a positive divisor of batch_size {t['batch_size']}")
     accum = t["batch_size"] // micro
     t["micro_batch"] = micro
     # The run's name ends up in every file it writes; keep it unique if you
