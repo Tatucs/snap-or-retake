@@ -23,7 +23,8 @@ table, marked "no", and the next step builds on the last one that did.
 | 3 | stride 2 + doubled widths [8,16,32,64] → [16,32,64,128] | the same number of parameters might be too few to use the extra detail from stride 2; more channels give more capacity | `configs/reference_doubled_widths.yaml` | 0.1724 | 0.1761 | 0.2383 | 0.1724 | 0.1947 | no |
 | 4 | stride 2 + extra block [8,16,32,64] → [8,16,32,64,128] | stride 2 made the model see smaller regions; one more block makes them bigger again | `configs/reference_stride2_5blocks.yaml` | 0.1637 | 0.1715 | 0.2220 | 0.1637 | 0.1840 | yes |
 | 5 | ResNet18 architecture | the data is too small to learn good features from scratch; a pretrained network already learnt general features; fine-tuning it should lead to better performance then training a model from scratch; lr chosen with lr range test (minimum 5.3e-4 / 3 = 1.8e-4) | `configs/resnet18.yaml` | 0.1339 | 0.1329 | 0.1408 | 0.1270 | 0.1337 | yes |
-| 6 | | | | | | | | | |
+| 6 | ResNet18, image size 768 → 1024 | with more input resolution the network gets more information, so it could extract more infromation from it; it might help with edge cases; same lr 1.8e-4, effective batch 32 (micro-batch 8 × 4 gradient accumulation) | `configs/resnet18_1024.yaml` | 0.1259 | 0.1335 | 0.1444 | 0.1228 | 0.1320 | yes |
+| 7 | | | | | | | | | |
 
 **Selected submission:** step __, `submissions/<file>.csv`, public RMSE ____,
 checkpoint `<path or link>`.
