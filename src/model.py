@@ -6,11 +6,64 @@ job of src/loss.py, so that the loss and the prediction can never disagree.
 """
 from __future__ import annotations
 
+import contextlib
+import functools
 import math
 from pathlib import Path
 
 import torch
 import torch.nn as nn
+
+
+@contextlib.contextmanager
+def _keep_batchnorm_stats(segment: nn.Module):
+    """Undo the running-statistics update of every BatchNorm in `segment` on exit.
+
+    The recompute in the backward pass runs the segment in training mode a
+    second time; without this, BatchNorm would move its running mean and
+    variance twice per step (momentum ~0.19 instead of 0.1), and the eval-mode
+    network, the one that is validated and submitted, would differ.
+    """
+    saved = [(m, m.running_mean.clone(), m.running_var.clone(), m.num_batches_tracked.clone())
+             for m in segment.modules()
+             if isinstance(m, nn.modules.batchnorm._BatchNorm) and m.track_running_stats]
+    try:
+        yield
+    finally:
+        with torch.no_grad():
+            for m, mean, var, count in saved:
+                m.running_mean.copy_(mean)
+                m.running_var.copy_(var)
+                m.num_batches_tracked.copy_(count)
+
+
+def run_segments(segments, x: torch.Tensor, grad_checkpoint: bool) -> torch.Tensor:
+    """Run `segments` in order; with `grad_checkpoint`, as activation checkpoints.
+
+    A checkpointed segment keeps only its input in the forward pass and
+    recomputes its inner activations in the backward pass: much less memory
+    for about a third more time per step. The result is the same as without:
+    the random state is replayed (preserve_rng_state, so dropout and
+    stochastic depth draw the same masks), autocast is restored for the
+    recompute, and BatchNorm's running statistics are updated only once
+    (_keep_batchnorm_stats). It acts only while gradients are on, so
+    evaluation and prediction are untouched.
+    """
+    if not (grad_checkpoint and torch.is_grad_enabled()):
+        for s in segments:
+            x = s(x)
+        return x
+    from torch.utils.checkpoint import checkpoint
+
+    for s in segments:
+        x = checkpoint(s, x, use_reentrant=False,
+                       context_fn=functools.partial(_checkpoint_contexts, s))
+    return x
+
+
+def _checkpoint_contexts(segment: nn.Module):
+    """(forward context, recompute context) for torch.utils.checkpoint's context_fn."""
+    return contextlib.nullcontext(), _keep_batchnorm_stats(segment)
 
 
 def conv_block(c_in: int, c_out: int, stride: int = 1, kernel: int = 3) -> nn.Sequential:
@@ -35,10 +88,13 @@ class SmallCNN(nn.Module):
     The network standardises its own input with the mean and standard
     deviation of the training pixels, stored in the checkpoint, so that
     prediction cannot forget to do it.
+
+    `grad_checkpoint` checkpoints the stem and each conv-pool block
+    (run_segments).
     """
 
     def __init__(self, widths=(8, 16, 32, 64), stem_stride: int = 4, stem_kernel: int = 7,
-                 dropout: float = 0.0, prior: float = 0.5):
+                 dropout: float = 0.0, prior: float = 0.5, grad_checkpoint: bool = False):
         super().__init__()
         layers = [conv_block(1, widths[0], stride=stem_stride, kernel=stem_kernel)]
         for c_in, c_out in zip(widths[:-1], widths[1:], strict=True):
@@ -46,6 +102,7 @@ class SmallCNN(nn.Module):
         self.features = nn.Sequential(*layers)
         self.drop = nn.Dropout(dropout)
         self.head = nn.Linear(2 * widths[-1], 1)
+        self.grad_checkpoint = grad_checkpoint
         self.register_buffer("in_mean", torch.tensor(0.5))
         self.register_buffer("in_std", torch.tensor(0.25))
 
@@ -59,8 +116,14 @@ class SmallCNN(nn.Module):
         nn.init.normal_(self.head.weight, std=1e-3)
         nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
 
+    def segments(self) -> list[nn.Module]:
+        """The stem, then each conv block with its pooling (the same modules, so the same state_dict)."""
+        f = self.features
+        return [f[0]] + [f[i:i + 2] for i in range(1, len(f), 2)]
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        f = self.features((x - self.in_mean) / self.in_std)
+        f = run_segments(self.segments(), (x - self.in_mean) / self.in_std,
+                         self.grad_checkpoint and self.training)
         f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
         return self.head(self.drop(f)).squeeze(1)
 
@@ -76,12 +139,17 @@ class ResNet18Reg(nn.Module):
 
     The input buffers default to the ImageNet statistics in grey (mean of the
     RGB means and stds), the range the pretrained filters were trained on.
+
+    `grad_checkpoint` checkpoints the stem (conv1, bn1, relu, maxpool) and
+    each of the 8 BasicBlocks (run_segments). BatchNorm still sees the whole
+    micro-batch, and its running statistics still move once per forward pass.
     """
 
     IMAGENET_GREY_MEAN = 0.449
     IMAGENET_GREY_STD = 0.226
 
-    def __init__(self, pretrained: bool = True, dropout: float = 0.0, prior: float = 0.5):
+    def __init__(self, pretrained: bool = True, dropout: float = 0.0, prior: float = 0.5,
+                 grad_checkpoint: bool = False):
         super().__init__()
         from torchvision.models import ResNet18_Weights, resnet18
 
@@ -93,6 +161,7 @@ class ResNet18Reg(nn.Module):
                                       net.layer1, net.layer2, net.layer3, net.layer4)
         self.drop = nn.Dropout(dropout)
         self.head = nn.Linear(2 * 512, 1)
+        self.grad_checkpoint = grad_checkpoint
         self.register_buffer("in_mean", torch.tensor(self.IMAGENET_GREY_MEAN))
         self.register_buffer("in_std", torch.tensor(self.IMAGENET_GREY_STD))
         # Pretrained filters expect the ImageNet range: train.py and sanity.py
@@ -103,8 +172,14 @@ class ResNet18Reg(nn.Module):
         nn.init.normal_(self.head.weight, std=1e-3)
         nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
 
+    def segments(self) -> list[nn.Module]:
+        """The stem, then the BasicBlocks of layer1..layer4 one by one."""
+        f = self.features
+        return [f[:4]] + [block for layer in f[4:] for block in layer]
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        f = self.features((x - self.in_mean) / self.in_std)
+        f = run_segments(self.segments(), (x - self.in_mean) / self.in_std,
+                         self.grad_checkpoint and self.training)
         f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
         return self.head(self.drop(f)).squeeze(1)
 
@@ -115,11 +190,14 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -
     and prediction must not touch the network."""
     m = cfg["model"]
     arch = m.get("arch", "smallcnn")      # old configs have no arch key: they are all SmallCNN
+    # grad_checkpoint (activation checkpointing) changes memory and speed, not
+    # the result; a missing key (every older config and checkpoint) means off.
+    gc = bool(m.get("grad_checkpoint", False))
     if arch == "smallcnn":
-        return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior)
+        return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior, gc)
     if arch == "resnet18":
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
-        return ResNet18Reg(use_pretrained, m.get("dropout", 0.0), prior)
+        return ResNet18Reg(use_pretrained, m.get("dropout", 0.0), prior, gc)
     raise ValueError(f"unknown model.arch: {arch!r}")
 
 
