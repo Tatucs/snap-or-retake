@@ -28,7 +28,9 @@ def param_groups(model: torch.nn.Module, weight_decay: float, lr: float,
     Tensors with more than one dimension are convolution kernels and linear
     weight matrices; the one-dimensional ones are biases and the BatchNorm
     scales and shifts. Pulling those towards zero would only fight the
-    normalisation, so they get no decay.
+    normalisation, so they get no decay. ConvNeXt's `layer_scale` is a
+    per-channel scale too, stored as (C, 1, 1): it is matched by name and
+    gets no decay either.
 
     The head (`model.head`, the new output layer) trains at `lr`; everything
     else is the backbone and trains at `backbone_lr`. A fine-tuned pretrained
@@ -46,10 +48,11 @@ def param_groups(model: torch.nn.Module, weight_decay: float, lr: float,
         raise ValueError(f"train.backbone_lr must be positive, got {backbone_lr}")
     groups = []
     for part, part_lr in (("head", lr), ("backbone", backbone_lr)):
-        params = [p for n, p in model.named_parameters()
+        params = [(n, p) for n, p in model.named_parameters()
                   if p.requires_grad and (n.startswith("head.") == (part == "head"))]
-        for suffix, wd, chosen in (("", weight_decay, [p for p in params if p.ndim > 1]),
-                                   ("_no_decay", 0.0, [p for p in params if p.ndim <= 1])):
+        decay = [p for n, p in params if p.ndim > 1 and not n.endswith("layer_scale")]
+        no_decay = [p for n, p in params if p.ndim <= 1 or n.endswith("layer_scale")]
+        for suffix, wd, chosen in (("", weight_decay, decay), ("_no_decay", 0.0, no_decay)):
             if chosen:
                 groups.append({"params": chosen, "weight_decay": wd, "lr": part_lr,
                                "name": part + suffix})

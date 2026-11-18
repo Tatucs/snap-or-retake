@@ -1,5 +1,5 @@
-"""The networks (lab 4's SmallCNN, a pretrained ResNet-18), how the config builds one,
-and how a checkpoint gives it back.
+"""The networks (lab 4's SmallCNN, pretrained ResNet-18 and ConvNeXt-Tiny), how the
+config builds one, and how a checkpoint gives it back.
 
 The network returns a logit. Turning that into a usability prediction is the
 job of src/loss.py, so that the loss and the prediction can never disagree.
@@ -184,6 +184,65 @@ class ResNet18Reg(nn.Module):
         return self.head(self.drop(f)).squeeze(1)
 
 
+class ConvNeXtTinyReg(nn.Module):
+    """torchvision's ConvNeXt-Tiny as a one-logit regressor on grey pages.
+
+    Same recipe as ResNet18Reg: the 4 x 4 stride-4 patchify stem takes one
+    channel (ImageNet weights summed over RGB), the pretrained final
+    LayerNorm is kept, and the classifier is replaced by the avg + max pooling
+    head (768 + 768) into one logit with tiny weights and the bias at
+    logit(prior).
+
+    ConvNeXt normalises with LayerNorm, not BatchNorm, so every image is
+    normalised on its own: gradient accumulation over micro-batches gives
+    the same update as the full batch.
+
+    `drop_path` is torchvision's stochastic depth (0.1 is its default for
+    Tiny). `grad_checkpoint` checkpoints each CNBlock (run_segments); the
+    stem and the three downsamplings are cheap and run as they are.
+    """
+
+    IMAGENET_GREY_MEAN = 0.449
+    IMAGENET_GREY_STD = 0.226
+
+    def __init__(self, pretrained: bool = True, dropout: float = 0.0, drop_path: float = 0.1,
+                 grad_checkpoint: bool = False, prior: float = 0.5):
+        super().__init__()
+        from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
+
+        net = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None,
+                            stochastic_depth_prob=drop_path)
+        old = net.features[0][0]                       # Conv2d(3, 96, 4, stride 4)
+        stem = nn.Conv2d(1, old.out_channels, old.kernel_size, stride=old.stride, bias=True)
+        with torch.no_grad():
+            stem.weight.copy_(old.weight.sum(dim=1, keepdim=True))
+            stem.bias.copy_(old.bias)
+        net.features[0][0] = stem
+        self.features = net.features                   # stem, 4 stages, 3 downsamplings
+        self.norm = net.classifier[0]                  # pretrained LayerNorm2d(768)
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Linear(2 * 768, 1)
+        self.grad_checkpoint = grad_checkpoint
+        self.register_buffer("in_mean", torch.tensor(self.IMAGENET_GREY_MEAN))
+        self.register_buffer("in_std", torch.tensor(self.IMAGENET_GREY_STD))
+        self.fixed_input_stats = pretrained            # see ResNet18Reg
+
+        p = min(max(float(prior), 1e-3), 1 - 1e-3)
+        nn.init.normal_(self.head.weight, std=1e-3)
+        nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = (x - self.in_mean) / self.in_std
+        # Even entries of `features` are the stem and the downsamplings (run as
+        # they are); odd entries are the stages, checkpointed block by block.
+        on = self.grad_checkpoint and self.training
+        for i, part in enumerate(self.features):
+            x = run_segments(list(part), x, on) if i % 2 else part(x)
+        f = self.norm(x)
+        f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
+        return self.head(self.drop(f)).squeeze(1)
+
+
 def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -> nn.Module:
     """The network the config describes. `pretrained=None` follows the config;
     load_checkpoint passes False, because the weights come from the checkpoint
@@ -198,6 +257,10 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -
     if arch == "resnet18":
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
         return ResNet18Reg(use_pretrained, m.get("dropout", 0.0), prior, gc)
+    if arch == "convnext_tiny":
+        use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
+        return ConvNeXtTinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
+                               gc, prior)
     raise ValueError(f"unknown model.arch: {arch!r}")
 
 
