@@ -15,8 +15,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Dependencies are installed before the code is mounted, so editing a source
 # file does not invalidate the layer and trigger a reinstall.
-COPY requirements.txt /tmp/requirements.txt
-RUN pip install --no-cache-dir -r /tmp/requirements.txt
+# Two constraint files keep a rebuild from changing what is already there:
+# torch-pin.txt pins torch, torchvision and torchaudio to the builds in the
+# base image (pip fails instead of silently replacing the CUDA build), and
+# constraints.txt pins every other package to the version the earlier
+# experiments ran with. Only packages new to requirements.txt are resolved.
+COPY requirements.txt constraints.txt /tmp/
+RUN pip list --format=freeze | grep -iE '^(torch|torchvision|torchaudio)==' > /tmp/torch-pin.txt \
+    && cat /tmp/torch-pin.txt \
+    && pip install --no-cache-dir -r /tmp/requirements.txt -c /tmp/torch-pin.txt -c /tmp/constraints.txt
 
 # Run as a normal user, not root. Without this, every file the container writes
 # into the mounted project is owned by root on the host. If your host UID is not
