@@ -32,6 +32,7 @@ table, marked "no", and the next step builds on the last one that did.
 | 12 | step 6 with ResNet18 → ConvNeXt-Tiny | ResNet18 overfits and its BatchNorm depends on the micro-batch size; ConvNeXt uses LayerNorm, so micro-batching is exact, and it is a stronger, more modern pretrained backbone; same lr 1.8e-4, effective batch 32 | `configs/convnext_tiny_1024.yaml` | 0.1288 | 0.1156 | 0.1292 | 0.1151 | 0.1224 | yes |
 | 13 | drop path 0.0 → 0.1 | randomly skipping residual blocks regularises the network without touching the images, this can reduce overfitting | `configs/convnext_tiny_dp01.yaml` | 0.1246 | 0.1208 | 0.1193 | 0.1138 | 0.1191 | yes |
 | 14 | ConvNeXt-Tiny → ConvNeXt V2-Tiny | the added Global Response Normalisation, the pretraining and fine-tuning on ImageNet-22k and -1k might lead to better generalisation and overall performance | `configs/convnext_v2_dp01.yaml` | 0.1284 | 0.1153 | 0.1372 | 0.1202 | 0.1263 | no |
+| 15 | step 13 with lr 1.8e-4 → 3.1e-4 | the ConvNeXt range test gives 3.1e-4; the training curves at 1.8e-4 were smooth, so there is room for a larger step size | `configs/convnext_tiny_lr3.1e-04.yaml` | 0.1244 | 0.1190 | 0.1253 | 0.1162 | 0.1212 | no |
 
 **Selected submission:** step __, `submissions/<file>.csv`, public RMSE ____,
 checkpoint `<path or link>`.
