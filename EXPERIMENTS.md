@@ -30,6 +30,8 @@ table, marked "no", and the next step builds on the last one that did.
 | 10 | step 6 with BatchNorm micro-batch 8 → 16 |  With gradient accumulation, BatchNorm computes its statistics on each micro-batch, not on the effective batch. Step 6's micro-batch of 8 (needed to fit 1024 px) gives noisy statistics, so 16 should normalise more steadily. | `configs/resnet18_1024_gc.yaml` | 0.1218 | 0.1451 | 0.1510 | 0.1255 | 0.1363 | no |
 | 11 | step 10 with batch 32 → 64 | a larger batch averages the gradient over more photos, so the update is less noisy and the mid-training validation jumps should shrink; lr from a new range test at batch 64 (2.2e-4) | `configs/resnet18_64b.yaml` | 0.1295 | 0.1417 | 0.1568 | 0.1328 | 0.1412 | no |
 | 12 | step 6 with ResNet18 → ConvNeXt-Tiny | ResNet18 overfits and its BatchNorm depends on the micro-batch size; ConvNeXt uses LayerNorm, so micro-batching is exact, and it is a stronger, more modern pretrained backbone; same lr 1.8e-4, effective batch 32 | `configs/convnext_tiny_1024.yaml` | 0.1288 | 0.1156 | 0.1292 | 0.1151 | 0.1224 | yes |
+| 13 | drop path 0.0 → 0.1 | randomly skipping residual blocks regularises the network without touching the images, this can reduce overfitting | `configs/convnext_tiny_dp01.yaml` | 0.1246 | 0.1208 | 0.1193 | 0.1138 | 0.1191 | yes |
+| 14 | ConvNeXt-Tiny → ConvNeXt V2-Tiny | the added Global Response Normalisation, the pretraining and fine-tuning on ImageNet-22k and -1k might lead to better generalisation and overall performance | `configs/convnext_v2_dp01.yaml` | 0.1284 | 0.1153 | 0.1372 | 0.1202 | 0.1263 | no |
 
 **Selected submission:** step __, `submissions/<file>.csv`, public RMSE ____,
 checkpoint `<path or link>`.
