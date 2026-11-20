@@ -1,4 +1,4 @@
-"""The networks (lab 4's SmallCNN, pretrained ResNet-18 and ConvNeXt-Tiny), how the
+"""The networks (lab 4's SmallCNN, pretrained ResNet-18, ConvNeXt-Tiny and ConvNeXt V2-Tiny), how the
 config builds one, and how a checkpoint gives it back.
 
 The network returns a logit. Turning that into a usability prediction is the
@@ -243,6 +243,65 @@ class ConvNeXtTinyReg(nn.Module):
         return self.head(self.drop(f)).squeeze(1)
 
 
+class ConvNeXtV2TinyReg(nn.Module):
+    """timm's ConvNeXt V2-Tiny as a one-logit regressor on grey pages.
+
+    The same body as ConvNeXt-Tiny (stages 3-3-9-3, widths 96..768) plus
+    Global Response Normalisation in every block, with weights from masked-
+    autoencoder pretraining (FCMAE: the network learned to reconstruct
+    hidden pixels), then fine-tuned on ImageNet-22k and -1k. Everything else
+    follows ConvNeXtTinyReg: the stem takes one channel (timm's `in_chans=1`
+    sums the RGB weights, as the other classes do), the pretrained final
+    LayerNorm is kept, and the avg + max head gives one logit with tiny weights
+    and the bias at logit(prior). Its input statistics are ImageNet's, the same
+    grey values as the other pretrained nets.
+
+    Only LayerNorm and GRN, which normalise each image on its own: micro-
+    batching is exact. `drop_path` is timm's stochastic depth rate.
+    `grad_checkpoint` checkpoints each block (run_segments).
+
+    timm is imported here, not at the top of the file, so the other networks
+    still build where timm is missing. `pretrained=False` (load_checkpoint)
+    downloads nothing.
+    """
+
+    TIMM_NAME = "convnextv2_tiny.fcmae_ft_in22k_in1k"
+    IMAGENET_GREY_MEAN = 0.449
+    IMAGENET_GREY_STD = 0.226
+
+    def __init__(self, pretrained: bool = True, dropout: float = 0.0, drop_path: float = 0.1,
+                 grad_checkpoint: bool = False, prior: float = 0.5):
+        super().__init__()
+        import timm
+
+        net = timm.create_model(self.TIMM_NAME, pretrained=pretrained, in_chans=1,
+                                drop_path_rate=drop_path)
+        if not isinstance(net.norm_pre, nn.Identity):
+            raise RuntimeError(f"{self.TIMM_NAME}: expected no norm_pre, the head norm is used instead")
+        self.stem = net.stem                           # Conv2d(1, 96, 4, stride 4), LayerNorm2d
+        self.stages = net.stages                       # 4 x (downsample, blocks)
+        self.norm = net.head.norm                      # pretrained LayerNorm2d(768)
+        self.drop = nn.Dropout(dropout)
+        self.head = nn.Linear(2 * 768, 1)
+        self.grad_checkpoint = grad_checkpoint
+        self.register_buffer("in_mean", torch.tensor(self.IMAGENET_GREY_MEAN))
+        self.register_buffer("in_std", torch.tensor(self.IMAGENET_GREY_STD))
+        self.fixed_input_stats = pretrained            # see ResNet18Reg
+
+        p = min(max(float(prior), 1e-3), 1 - 1e-3)
+        nn.init.normal_(self.head.weight, std=1e-3)
+        nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.stem((x - self.in_mean) / self.in_std)
+        on = self.grad_checkpoint and self.training
+        for stage in self.stages:                      # what timm's ConvNeXtStage.forward does
+            x = run_segments(list(stage.blocks), stage.downsample(x), on)
+        f = self.norm(x)
+        f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
+        return self.head(self.drop(f)).squeeze(1)
+
+
 def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -> nn.Module:
     """The network the config describes. `pretrained=None` follows the config;
     load_checkpoint passes False, because the weights come from the checkpoint
@@ -261,6 +320,10 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
         return ConvNeXtTinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
                                gc, prior)
+    if arch == "convnextv2_tiny":
+        use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
+        return ConvNeXtV2TinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
+                                 gc, prior)
     raise ValueError(f"unknown model.arch: {arch!r}")
 
 

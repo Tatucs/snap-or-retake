@@ -9,6 +9,13 @@ scikit-learn==1.5.2
 opencv-python-headless==4.10.0.84
 pillow==10.4.0
 
+# ConvNeXt V2 backbone (src/model.py, arch convnextv2_tiny); weights come from
+# the Hugging Face Hub, only when training with pretrained: true.
+timm==1.0.20
+huggingface_hub==0.35.3          # 0.x: needs only packages already here (1.x adds pydantic, typer, rich)
+safetensors==0.6.2
+hf-xet==1.8.0
+
 matplotlib==3.9.2
 seaborn==0.13.2
 
