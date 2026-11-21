@@ -49,6 +49,24 @@ from src.model import build_model
 from src.optim import lr_at, param_groups
 
 
+def ema_of(model: torch.nn.Module, decay: float) -> torch.optim.swa_utils.AveragedModel:
+    """A shadow copy of `model` whose weights are an exponential moving average of its weights.
+
+    After every optimiser step: ema = d * ema + (1 - d) * live. The copy gets
+    no gradients and is never trained; it is the one validated and saved.
+    `d` ramps up as min(decay, (1 + n) / (10 + n)) over the n updates so far,
+    so the first steps (still near the pretrained weights) are forgotten
+    quickly instead of dominating a short run. Buffers (the input statistics)
+    are carried along; ConvNeXt has no BatchNorm to average.
+    """
+    def avg(ema_p, live_p, n):
+        n = float(n)
+        d = min(decay, (1 + n) / (10 + n))
+        return ema_p * d + live_p * (1 - d)
+
+    return torch.optim.swa_utils.AveragedModel(model, avg_fn=avg, use_buffers=True)
+
+
 def pixel_stats(ds: Photos, n: int = 200) -> tuple[float, float]:
     """Mean and standard deviation of the pixels of up to `n` training photographs.
 
@@ -194,6 +212,12 @@ def main() -> None:
         print(f"learning rates: head {t['lr']:.1e}, backbone {t['backbone_lr']:.1e}")
     total = t["epochs"] * steps
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_at(s, total, t["warmup"]))
+    # train.ema (optional, missing means off): the decay of a weight EMA. The
+    # EMA copy, not the live network, is validated each epoch and saved.
+    ema = ema_of(model, float(t["ema"])) if t.get("ema") else None
+    if ema is not None:
+        print(f"weight EMA: decay {float(t['ema'])}")
+    net = ema.module if ema is not None else model   # the network that is validated and saved
 
     log = []
     for epoch in range(1, t["epochs"] + 1):
@@ -222,13 +246,15 @@ def main() -> None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
+            if ema is not None:
+                ema.update_parameters(model)
         # train_rmse is measured on augmented photographs while the weights were
         # still changing, so it is only a rough guide; val_rmse (fold runs) is
         # computed after the epoch on every photograph of the held-out fold.
         row = {"epoch": epoch, "train_rmse": math.sqrt(np.mean(losses)),
                "seconds": round(time.time() - start)}
         if val_dl is not None:
-            row["val_rmse"] = rmse(va[TARGET], predict(model, val_dl, t["amp"]))
+            row["val_rmse"] = rmse(va[TARGET], predict(net, val_dl, t["amp"]))
         log.append(row)
         lrs = {g["name"]: g["lr"] for g in opt.param_groups}
         tracking.log({**row, "lr": lrs["head"], "lr_backbone": lrs.get("backbone", lrs["head"])})
@@ -242,7 +268,7 @@ def main() -> None:
     # network and image size from the checkpoint alone.
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    torch.save({"config": cfg, "state_dict": model.state_dict(), "fold": a.fold},
+    torch.save({"config": cfg, "state_dict": net.state_dict(), "fold": a.fold},
                out / f"{name}.pt")
     pd.DataFrame(log).to_csv(out / f"{name}_log.csv", index=False)
     summary = {}
@@ -250,7 +276,7 @@ def main() -> None:
         # One row per validation photograph: label, prediction and the columns
         # you need for error analysis. Pool the four folds' files for the
         # out-of-fold RMSE in EXPERIMENTS.md.
-        p = predict(model, val_dl, t["amp"])
+        p = predict(net, val_dl, t["amp"])
         res = va[["image_id", TARGET, "eval_ok", "family"]].assign(pred=p)
         res.to_csv(out / f"{name}_val.csv", index=False)
         # The reported score leaves out the 47 photographs with eval_ok = 0,
