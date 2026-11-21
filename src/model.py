@@ -203,6 +203,13 @@ class ConvNeXtTinyReg(nn.Module):
 
     `in_chans=3` keeps the pretrained RGB stem as it is and standardises with
     the ImageNet per-channel statistics (step 17, RGB input).
+
+    `pool="attn"` replaces avg + max with attention pooling: a 1 x 1
+    convolution scores every position, a softmax over the positions turns the
+    scores into weights, and the head sees the weighted mean of the features
+    (768). The scoring convolution starts at zero, so the untrained network
+    pools by plain averaging; training learns where to look (text, not margins).
+    Both defaults reproduce every earlier checkpoint.
     """
 
     IMAGENET_GREY_MEAN = 0.449
@@ -211,10 +218,13 @@ class ConvNeXtTinyReg(nn.Module):
     IMAGENET_RGB_STD = (0.229, 0.224, 0.225)
 
     def __init__(self, pretrained: bool = True, dropout: float = 0.0, drop_path: float = 0.1,
-                 grad_checkpoint: bool = False, prior: float = 0.5, in_chans: int = 1):
+                 grad_checkpoint: bool = False, prior: float = 0.5, in_chans: int = 1,
+                 pool: str = "avgmax"):
         super().__init__()
         from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
 
+        if pool not in ("avgmax", "attn"):
+            raise ValueError(f"model.pool must be 'avgmax' or 'attn', got {pool!r}")
         net = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None,
                             stochastic_depth_prob=drop_path)
         if in_chans == 1:
@@ -233,7 +243,12 @@ class ConvNeXtTinyReg(nn.Module):
         self.features = net.features                   # stem, 4 stages, 3 downsamplings
         self.norm = net.classifier[0]                  # pretrained LayerNorm2d(768)
         self.drop = nn.Dropout(dropout)
-        self.head = nn.Linear(2 * 768, 1)
+        self.pool = pool
+        if pool == "attn":
+            self.attn = nn.Conv2d(768, 1, 1)           # one score per position
+            nn.init.zeros_(self.attn.weight)
+            nn.init.zeros_(self.attn.bias)
+        self.head = nn.Linear(768 if pool == "attn" else 2 * 768, 1)
         self.grad_checkpoint = grad_checkpoint
         self.register_buffer("in_mean", mean)
         self.register_buffer("in_std", std)
@@ -251,7 +266,12 @@ class ConvNeXtTinyReg(nn.Module):
         for i, part in enumerate(self.features):
             x = run_segments(list(part), x, on) if i % 2 else part(x)
         f = self.norm(x)
-        f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
+        if self.pool == "attn":
+            # weights in fp32: a softmax over ~1000 positions is too coarse in bfloat16
+            w = self.attn(f).flatten(2).float().softmax(-1)          # (B, 1, HW)
+            f = (f.flatten(2).float() * w).sum(-1)                   # (B, 768)
+        else:
+            f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
         return self.head(self.drop(f)).squeeze(1)
 
 
@@ -330,9 +350,10 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -
         return ResNet18Reg(use_pretrained, m.get("dropout", 0.0), prior, gc)
     if arch == "convnext_tiny":
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
-        # data.channels is missing in configs before step 16: grey
+        # data.channels and model.pool are missing in configs before step 16: grey, avg + max
         return ConvNeXtTinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
-                               gc, prior, int(cfg["data"].get("channels", 1)))
+                               gc, prior, int(cfg["data"].get("channels", 1)),
+                               m.get("pool", "avgmax"))
     if arch == "convnextv2_tiny":
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
         return ConvNeXtV2TinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
