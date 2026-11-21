@@ -42,7 +42,7 @@ from torch.utils.data import DataLoader
 
 from src import tracking
 from src.config import autocast, device, load_config, seed_everything
-from src.data import TARGET, Photos, assign_folds, cache_path, train_table, worker_init
+from src.data import TARGET, Photos, assign_folds, cache_path, channels, train_table, worker_init
 from src.evaluate import predict, rmse
 from src.loss import loss_fn
 from src.model import build_model
@@ -96,7 +96,8 @@ def make_loader(cfg: dict, rows: pd.DataFrame, augment: bool,
     """
     d, t = cfg["data"], cfg["train"]
     ds = Photos([cache_path(cfg, "train", i) for i in rows["image_id"]], rows[TARGET],
-                size=d["image_size"], augment=augment, max_shift=t["max_shift"])
+                size=d["image_size"], augment=augment, max_shift=t["max_shift"],
+                channels=channels(cfg))
     g = torch.Generator().manual_seed(cfg["seed"])
     return DataLoader(ds, batch_size=batch_size or t["batch_size"], shuffle=augment, drop_last=augment,
                       num_workers=t["num_workers"], pin_memory=True, generator=g,
@@ -115,7 +116,7 @@ def build_network(cfg: dict, tr: pd.DataFrame, dev: torch.device) -> torch.nn.Mo
     model = build_model(cfg, prior=float(tr[TARGET].mean()))
     if not getattr(model, "fixed_input_stats", False):   # pretrained nets keep the ImageNet stats
         mean, std = pixel_stats(Photos([cache_path(cfg, "train", i) for i in tr["image_id"]],
-                                       size=cfg["data"]["image_size"]))
+                                       size=cfg["data"]["image_size"], channels=channels(cfg)))
         model.in_mean.fill_(mean)
         model.in_std.fill_(std)
     return model.to(dev)

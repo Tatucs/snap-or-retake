@@ -200,31 +200,43 @@ class ConvNeXtTinyReg(nn.Module):
     `drop_path` is torchvision's stochastic depth (0.1 is its default for
     Tiny). `grad_checkpoint` checkpoints each CNBlock (run_segments); the
     stem and the three downsamplings are cheap and run as they are.
+
+    `in_chans=3` keeps the pretrained RGB stem as it is and standardises with
+    the ImageNet per-channel statistics (step 17, RGB input).
     """
 
     IMAGENET_GREY_MEAN = 0.449
     IMAGENET_GREY_STD = 0.226
+    IMAGENET_RGB_MEAN = (0.485, 0.456, 0.406)
+    IMAGENET_RGB_STD = (0.229, 0.224, 0.225)
 
     def __init__(self, pretrained: bool = True, dropout: float = 0.0, drop_path: float = 0.1,
-                 grad_checkpoint: bool = False, prior: float = 0.5):
+                 grad_checkpoint: bool = False, prior: float = 0.5, in_chans: int = 1):
         super().__init__()
         from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
 
         net = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None,
                             stochastic_depth_prob=drop_path)
-        old = net.features[0][0]                       # Conv2d(3, 96, 4, stride 4)
-        stem = nn.Conv2d(1, old.out_channels, old.kernel_size, stride=old.stride, bias=True)
-        with torch.no_grad():
-            stem.weight.copy_(old.weight.sum(dim=1, keepdim=True))
-            stem.bias.copy_(old.bias)
-        net.features[0][0] = stem
+        if in_chans == 1:
+            old = net.features[0][0]                   # Conv2d(3, 96, 4, stride 4)
+            stem = nn.Conv2d(1, old.out_channels, old.kernel_size, stride=old.stride, bias=True)
+            with torch.no_grad():
+                stem.weight.copy_(old.weight.sum(dim=1, keepdim=True))
+                stem.bias.copy_(old.bias)
+            net.features[0][0] = stem
+            mean, std = torch.tensor(self.IMAGENET_GREY_MEAN), torch.tensor(self.IMAGENET_GREY_STD)
+        elif in_chans == 3:                            # the pretrained stem as it is
+            mean = torch.tensor(self.IMAGENET_RGB_MEAN).view(3, 1, 1)
+            std = torch.tensor(self.IMAGENET_RGB_STD).view(3, 1, 1)
+        else:
+            raise ValueError(f"in_chans must be 1 or 3, got {in_chans}")
         self.features = net.features                   # stem, 4 stages, 3 downsamplings
         self.norm = net.classifier[0]                  # pretrained LayerNorm2d(768)
         self.drop = nn.Dropout(dropout)
         self.head = nn.Linear(2 * 768, 1)
         self.grad_checkpoint = grad_checkpoint
-        self.register_buffer("in_mean", torch.tensor(self.IMAGENET_GREY_MEAN))
-        self.register_buffer("in_std", torch.tensor(self.IMAGENET_GREY_STD))
+        self.register_buffer("in_mean", mean)
+        self.register_buffer("in_std", std)
         self.fixed_input_stats = pretrained            # see ResNet18Reg
 
         p = min(max(float(prior), 1e-3), 1 - 1e-3)
@@ -318,8 +330,9 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -
         return ResNet18Reg(use_pretrained, m.get("dropout", 0.0), prior, gc)
     if arch == "convnext_tiny":
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
+        # data.channels is missing in configs before step 16: grey
         return ConvNeXtTinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
-                               gc, prior)
+                               gc, prior, int(cfg["data"].get("channels", 1)))
     if arch == "convnextv2_tiny":
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
         return ConvNeXtV2TinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),

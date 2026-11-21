@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 from torch.utils.data import DataLoader
 
-from src.data import TARGET, Photos, cache_path, test_table
+from src.data import TARGET, Photos, cache_path, channels, test_table
 from src.evaluate import predict
 from src.model import load_checkpoint
 
@@ -37,7 +37,7 @@ def main() -> None:
         if missing:
             raise SystemExit(f"{len(missing)} test photographs are not resized yet; "
                              f"run python -m src.prepare first")
-        dl = DataLoader(Photos(paths, size=cfg["data"]["image_size"]),
+        dl = DataLoader(Photos(paths, size=cfg["data"]["image_size"], channels=channels(cfg)),
                         batch_size=a.batch_size, num_workers=a.workers)
         preds.append(predict(model, dl, cfg["train"]["amp"]))
         print(f"{ck}: mean {preds[-1].mean():.4f}, sd {preds[-1].std():.4f}")

@@ -62,28 +62,40 @@ def resize_photo(src: Path, dst: Path, size: int) -> None:
     im.save(dst, quality=95)
 
 
-def letterbox(path: Path, size: int) -> np.ndarray:
-    """The photograph as grey uint8 (size, size): long side scaled to `size`, centred on mid-grey.
+def channels(cfg: dict) -> int:
+    """1 (grey, every config before step 16) or 3 (RGB): `data.channels`, missing means 1."""
+    c = int(cfg["data"].get("channels", 1))
+    if c not in (1, 3):
+        raise ValueError(f"data.channels must be 1 or 3, got {c}")
+    return c
+
+
+def letterbox(path: Path, size: int, channels: int = 1) -> np.ndarray:
+    """The photograph as uint8 (size, size) grey or (size, size, 3) RGB, long side scaled
+    to `size`, centred on mid-grey.
 
     Area averaging when shrinking, so that fine blur survives the resize as
-    well as it can; that blur is what the label is mostly about. Grey, as in
-    labs 3 and 4: the cache keeps the colour for whoever needs it.
+    well as it can; that blur is what the label is mostly about. Grey by
+    default, as in labs 3 and 4; `channels=3` keeps the colour of the cache.
     """
-    im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
-    h, w = im.shape
+    if channels == 3:
+        im = cv2.cvtColor(cv2.imread(str(path), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+    else:
+        im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    h, w = im.shape[:2]
     s = size / max(h, w)
     if s != 1.0:
         im = cv2.resize(im, (round(w * s), round(h * s)),
                         interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
-        h, w = im.shape
-    out = np.full((size, size), GREY, np.uint8)
+        h, w = im.shape[:2]
+    out = np.full((size, size) + im.shape[2:], GREY, np.uint8)
     top, left = (size - h) // 2, (size - w) // 2
     out[top:top + h, left:left + w] = im
     return out
 
 
 class Photos(Dataset):
-    """Photographs from the resize cache, letterboxed, as float tensors (1, size, size) in [0, 1].
+    """Photographs from the resize cache, letterboxed, as float tensors (channels, size, size) in [0, 1].
 
     With `augment`, each photograph is mirrored left-right with probability
     1/2 and shifted by up to `max_shift` px (lab 4's "safe" augmentation).
@@ -92,8 +104,9 @@ class Photos(Dataset):
     """
 
     def __init__(self, paths, targets=None, size: int = 768, augment: bool = False,
-                 max_shift: int = 16):
+                 max_shift: int = 16, channels: int = 1):
         self.paths = list(paths)
+        self.channels = channels
         self.targets = None if targets is None else np.asarray(targets, np.float32)
         self.size, self.augment, self.max_shift = size, augment, max_shift
 
@@ -101,16 +114,17 @@ class Photos(Dataset):
         return len(self.paths)
 
     def __getitem__(self, i: int):
-        x = letterbox(self.paths[i], self.size)
+        x = letterbox(self.paths[i], self.size, self.channels)
         if self.augment:
             if np.random.rand() < 0.5:
                 x = x[:, ::-1]
             s = self.max_shift
             if s:
-                pad = np.pad(x, s, constant_values=GREY)
+                pad = np.pad(x, ((s, s), (s, s)) + ((0, 0),) * (x.ndim - 2), constant_values=GREY)
                 dy, dx = np.random.randint(0, 2 * s + 1, size=2)
                 x = pad[dy:dy + self.size, dx:dx + self.size]
-        x = torch.from_numpy(np.ascontiguousarray(x)[None]).float().div_(255)
+        x = np.ascontiguousarray(x)
+        x = torch.from_numpy(x[None] if x.ndim == 2 else x.transpose(2, 0, 1).copy()).float().div_(255)
         y = torch.tensor(self.targets[i]) if self.targets is not None else torch.tensor(float("nan"))
         return x, y
 
