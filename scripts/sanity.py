@@ -37,6 +37,7 @@ from src.config import autocast, device, load_config, seed_everything
 from src.data import TARGET, Photos, cache_path, channels, train_table
 from src.loss import loss_fn, to_prediction
 from src.model import build_model
+from src.optim import param_groups
 
 
 def one_batch(cfg: dict, n: int) -> tuple[torch.Tensor, torch.Tensor, float]:
@@ -60,10 +61,15 @@ def fresh(cfg: dict, prior: float, x: torch.Tensor, dev: torch.device) -> torch.
     return model.to(dev)
 
 
-def train_steps(model, x, y, steps: int, lr: float, amp: bool, dev) -> list[float]:
-    """Train on this one batch only: AdamW, no weight decay, no schedule; the loss before every step."""
+def train_steps(model, x, y, steps: int, lr: float, amp: bool, dev,
+                backbone_lr: float | None = None) -> list[float]:
+    """Train on this one batch only: AdamW, no weight decay, no schedule; the loss before every step.
+
+    The head trains at `lr` and the rest at `backbone_lr` (None: `lr` too),
+    through the same parameter groups as train.py.
+    """
     model.train()
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.0)
+    opt = torch.optim.AdamW(param_groups(model, 0.0, lr, backbone_lr))
     losses = []
     for _ in range(steps):
         with autocast(dev, amp):
@@ -82,12 +88,17 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=16, help="photographs in the batch")
     ap.add_argument("--steps", type=int, default=100, help="steps of the overfitting check")
     ap.add_argument("--lr", type=float, default=None,
-                    help="learning rate of the overfitting check (default: the config's train.lr)")
+                    help="head learning rate of the overfitting check (default: the config's train.lr); "
+                         "a train.backbone_lr is scaled by the same factor")
     a = ap.parse_args()
 
     cfg = load_config(a.config) if a.config else load_config()
     amp = cfg["train"]["amp"]
-    lr = a.lr if a.lr is not None else float(cfg["train"]["lr"])
+    cfg_lr = float(cfg["train"]["lr"])
+    lr = a.lr if a.lr is not None else cfg_lr
+    bb = cfg["train"].get("backbone_lr")
+    backbone_lr = None if bb is None else float(bb) * lr / cfg_lr   # keeps the head/backbone ratio
+    lr_text = f"lr {lr:g}" if backbone_lr is None else f"lr head {lr:g}, backbone {backbone_lr:g}"
     dev = device()
     seed_everything(cfg["seed"])
     x, y, prior = one_batch(cfg, a.n)
@@ -118,16 +129,16 @@ def main() -> None:
 
     # 3. Overfit one batch.
     start = time.time()
-    losses = train_steps(model, x, y, a.steps, lr, amp, dev)
+    losses = train_steps(model, x, y, a.steps, lr, amp, dev, backbone_lr)
     report(losses[-1] < 1e-3, "overfit one batch",
-           f"loss {losses[0]:.4f} -> {losses[-1]:.5f} in {a.steps} steps at lr {lr:g}, {time.time() - start:.0f} s "
+           f"loss {losses[0]:.4f} -> {losses[-1]:.5f} in {a.steps} steps at {lr_text}, {time.time() - start:.0f} s "
            f"(should end below 0.001)")
 
     # 4. The same seed twice: five steps each, from the same seed.
     runs = []
     for _ in range(2):
         seed_everything(cfg["seed"])
-        runs.append(train_steps(fresh(cfg, prior, x, dev), x, y, 5, lr, amp, dev))
+        runs.append(train_steps(fresh(cfg, prior, x, dev), x, y, 5, lr, amp, dev, backbone_lr))
     gap = float(np.max(np.abs(np.subtract(*runs))))
     tol = 1e-6 if dev.type == "cpu" else 1e-4     # a GPU may add up in a different order between runs
     report(gap <= tol, "the same seed twice", f"largest difference of the losses {gap:.2e} (tolerance {tol:.0e})")
