@@ -368,6 +368,20 @@ class ConvNeXtV2TinyReg(nn.Module):
         raise ValueError(f"no depth for parameter {name!r}")
 
 
+class ConvNeXtTinyIn22kReg(ConvNeXtV2TinyReg):
+    """ConvNeXt-Tiny (V1, the same network as ConvNeXtTinyReg) with timm's
+    ImageNet-22k pretrained, ImageNet-1k fine-tuned weights.
+
+    Only the pretraining differs from ConvNeXtTinyReg (torchvision, ImageNet-1k
+    only): 14 million photographs of 21841 classes instead of 1.3 million of
+    1000. timm builds it with the same structure as ConvNeXt V2 (stem, stages,
+    head norm), so everything else is inherited: one-channel stem with the
+    RGB weights summed, avg + max head, checkpointing, `layer_id`.
+    """
+
+    TIMM_NAME = "convnext_tiny.fb_in22k_ft_in1k"
+
+
 def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -> nn.Module:
     """The network the config describes. `pretrained=None` follows the config;
     load_checkpoint passes False, because the weights come from the checkpoint
@@ -388,10 +402,10 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -
         return ConvNeXtTinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
                                gc, prior, int(cfg["data"].get("channels", 1)),
                                m.get("pool", "avgmax"))
-    if arch == "convnextv2_tiny":
+    if arch in ("convnextv2_tiny", "convnext_tiny_in22k"):
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
-        return ConvNeXtV2TinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
-                                 gc, prior)
+        cls = ConvNeXtV2TinyReg if arch == "convnextv2_tiny" else ConvNeXtTinyIn22kReg
+        return cls(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1), gc, prior)
     raise ValueError(f"unknown model.arch: {arch!r}")
 
 
