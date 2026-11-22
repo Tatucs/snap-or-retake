@@ -62,14 +62,16 @@ def fresh(cfg: dict, prior: float, x: torch.Tensor, dev: torch.device) -> torch.
 
 
 def train_steps(model, x, y, steps: int, lr: float, amp: bool, dev,
-                backbone_lr: float | None = None) -> list[float]:
+                backbone_lr: float | None = None, layer_decay: float | None = None,
+                attn_head_lr: bool = False) -> list[float]:
     """Train on this one batch only: AdamW, no weight decay, no schedule; the loss before every step.
 
     The head trains at `lr` and the rest at `backbone_lr` (None: `lr` too),
-    through the same parameter groups as train.py.
+    with the config's layer-wise decay and attention conv rate, through the
+    same parameter groups as train.py.
     """
     model.train()
-    opt = torch.optim.AdamW(param_groups(model, 0.0, lr, backbone_lr))
+    opt = torch.optim.AdamW(param_groups(model, 0.0, lr, backbone_lr, layer_decay, attn_head_lr))
     losses = []
     for _ in range(steps):
         with autocast(dev, amp):
@@ -99,6 +101,12 @@ def main() -> None:
     bb = cfg["train"].get("backbone_lr")
     backbone_lr = None if bb is None else float(bb) * lr / cfg_lr   # keeps the head/backbone ratio
     lr_text = f"lr {lr:g}" if backbone_lr is None else f"lr head {lr:g}, backbone {backbone_lr:g}"
+    layer_decay = cfg["train"].get("layer_decay")
+    if layer_decay is not None:
+        lr_text += f", layer decay {layer_decay:g}"
+    attn_head_lr = bool(cfg["train"].get("attn_head_lr", False))
+    if attn_head_lr:
+        lr_text += ", attn at the head lr"
     dev = device()
     seed_everything(cfg["seed"])
     x, y, prior = one_batch(cfg, a.n)
@@ -129,7 +137,7 @@ def main() -> None:
 
     # 3. Overfit one batch.
     start = time.time()
-    losses = train_steps(model, x, y, a.steps, lr, amp, dev, backbone_lr)
+    losses = train_steps(model, x, y, a.steps, lr, amp, dev, backbone_lr, layer_decay, attn_head_lr)
     report(losses[-1] < 1e-3, "overfit one batch",
            f"loss {losses[0]:.4f} -> {losses[-1]:.5f} in {a.steps} steps at {lr_text}, {time.time() - start:.0f} s "
            f"(should end below 0.001)")
@@ -138,7 +146,8 @@ def main() -> None:
     runs = []
     for _ in range(2):
         seed_everything(cfg["seed"])
-        runs.append(train_steps(fresh(cfg, prior, x, dev), x, y, 5, lr, amp, dev, backbone_lr))
+        runs.append(train_steps(fresh(cfg, prior, x, dev), x, y, 5, lr, amp, dev, backbone_lr, layer_decay,
+                                attn_head_lr))
     gap = float(np.max(np.abs(np.subtract(*runs))))
     tol = 1e-6 if dev.type == "cpu" else 1e-4     # a GPU may add up in a different order between runs
     report(gap <= tol, "the same seed twice", f"largest difference of the losses {gap:.2e} (tolerance {tol:.0e})")

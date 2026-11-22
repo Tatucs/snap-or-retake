@@ -206,10 +206,17 @@ def main() -> None:
     # steps (full batches), whatever the micro-batch size.
     # train.lr is the head's peak rate; train.backbone_lr (optional, missing
     # means the same as train.lr) is the backbone's (L6 parameter groups).
-    opt = torch.optim.AdamW(param_groups(model, t["weight_decay"], t["lr"], t.get("backbone_lr")),
+    # train.layer_decay (optional, missing means off): layer-wise decay of the
+    # backbone rate, stem lowest (src/optim.py). train.attn_head_lr (optional,
+    # missing means false): the attention pooling's conv trains at train.lr.
+    opt = torch.optim.AdamW(param_groups(model, t["weight_decay"], t["lr"], t.get("backbone_lr"),
+                                         t.get("layer_decay"), bool(t.get("attn_head_lr", False))),
                             lr=t["lr"])
     if t.get("backbone_lr") is not None:
         print(f"learning rates: head {t['lr']:.1e}, backbone {t['backbone_lr']:.1e}")
+    if t.get("layer_decay") is not None:
+        print("layer-wise rates: " + ", ".join(f"{g['name']} {g['lr']:.2e}" for g in opt.param_groups
+                                                if not g["name"].endswith("_no_decay")))
     total = t["epochs"] * steps
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: lr_at(s, total, t["warmup"]))
     # train.ema (optional, missing means off): the decay of a weight EMA. The

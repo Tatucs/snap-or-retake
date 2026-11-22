@@ -210,7 +210,14 @@ class ConvNeXtTinyReg(nn.Module):
     (768). The scoring convolution starts at zero, so the untrained network
     pools by plain averaging; training learns where to look (text, not margins).
     Both defaults reproduce every earlier checkpoint.
+
+    `layer_id` gives each backbone parameter its depth for layer-wise
+    learning-rate decay (src/optim.py): 0 the stem, 1-4 the stages, each with
+    the downsampling in front of it, the final norm (and `attn`, when it is
+    not trained at the head lr) with stage 4.
     """
+
+    num_layers = 4
 
     IMAGENET_GREY_MEAN = 0.449
     IMAGENET_GREY_STD = 0.226
@@ -274,6 +281,15 @@ class ConvNeXtTinyReg(nn.Module):
             f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
         return self.head(self.drop(f)).squeeze(1)
 
+    def layer_id(self, name: str) -> int:
+        """Depth of a backbone parameter: features.0 stem 0, features.1 stage 1, features.2-3 2, ..."""
+        if name.startswith("features."):
+            i = int(name.split(".")[1])
+            return i if i < 2 else (i + 2) // 2
+        if name.startswith(("norm.", "attn.")):
+            return self.num_layers
+        raise ValueError(f"no depth for parameter {name!r}")
+
 
 class ConvNeXtV2TinyReg(nn.Module):
     """timm's ConvNeXt V2-Tiny as a one-logit regressor on grey pages.
@@ -300,6 +316,8 @@ class ConvNeXtV2TinyReg(nn.Module):
     TIMM_NAME = "convnextv2_tiny.fcmae_ft_in22k_in1k"
     IMAGENET_GREY_MEAN = 0.449
     IMAGENET_GREY_STD = 0.226
+
+    num_layers = 4
 
     def __init__(self, pretrained: bool = True, dropout: float = 0.0, drop_path: float = 0.1,
                  grad_checkpoint: bool = False, prior: float = 0.5):
@@ -332,6 +350,16 @@ class ConvNeXtV2TinyReg(nn.Module):
         f = self.norm(x)
         f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
         return self.head(self.drop(f)).squeeze(1)
+
+    def layer_id(self, name: str) -> int:
+        """Depth of a backbone parameter: stem 0, stages.k k + 1 (with its downsampling), norm 4."""
+        if name.startswith("stem."):
+            return 0
+        if name.startswith("stages."):
+            return int(name.split(".")[1]) + 1
+        if name.startswith("norm."):
+            return self.num_layers
+        raise ValueError(f"no depth for parameter {name!r}")
 
 
 def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -> nn.Module:
