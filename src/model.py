@@ -209,6 +209,9 @@ class ConvNeXtTinyReg(nn.Module):
     scores into weights, and the head sees the weighted mean of the features
     (768). The scoring convolution starts at zero, so the untrained network
     pools by plain averaging; training learns where to look (text, not margins).
+    `pool="avgmax_attn"` keeps avg + max and adds the attention-pooled vector
+    (768 + 768 + 768): the head can fall back on the layout-independent avg +
+    max where the attention looks in the wrong place (step 18, fold 2).
     Both defaults reproduce every earlier checkpoint.
 
     `layer_id` gives each backbone parameter its depth for layer-wise
@@ -218,6 +221,7 @@ class ConvNeXtTinyReg(nn.Module):
     """
 
     num_layers = 4
+    POOLS = {"avgmax": 2, "attn": 1, "avgmax_attn": 3}   # pooled vectors of 768 each
 
     IMAGENET_GREY_MEAN = 0.449
     IMAGENET_GREY_STD = 0.226
@@ -230,8 +234,8 @@ class ConvNeXtTinyReg(nn.Module):
         super().__init__()
         from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
 
-        if pool not in ("avgmax", "attn"):
-            raise ValueError(f"model.pool must be 'avgmax' or 'attn', got {pool!r}")
+        if pool not in self.POOLS:
+            raise ValueError(f"model.pool must be one of {sorted(self.POOLS)}, got {pool!r}")
         net = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None,
                             stochastic_depth_prob=drop_path)
         if in_chans == 1:
@@ -251,11 +255,11 @@ class ConvNeXtTinyReg(nn.Module):
         self.norm = net.classifier[0]                  # pretrained LayerNorm2d(768)
         self.drop = nn.Dropout(dropout)
         self.pool = pool
-        if pool == "attn":
+        if "attn" in pool:
             self.attn = nn.Conv2d(768, 1, 1)           # one score per position
             nn.init.zeros_(self.attn.weight)
             nn.init.zeros_(self.attn.bias)
-        self.head = nn.Linear(768 if pool == "attn" else 2 * 768, 1)
+        self.head = nn.Linear(self.POOLS[pool] * 768, 1)
         self.grad_checkpoint = grad_checkpoint
         self.register_buffer("in_mean", mean)
         self.register_buffer("in_std", std)
@@ -273,13 +277,15 @@ class ConvNeXtTinyReg(nn.Module):
         for i, part in enumerate(self.features):
             x = run_segments(list(part), x, on) if i % 2 else part(x)
         f = self.norm(x)
-        if self.pool == "attn":
+        if self.pool == "avgmax":
+            p = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
+        else:
             # weights in fp32: a softmax over ~1000 positions is too coarse in bfloat16
             w = self.attn(f).flatten(2).float().softmax(-1)          # (B, 1, HW)
-            f = (f.flatten(2).float() * w).sum(-1)                   # (B, 768)
-        else:
-            f = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
-        return self.head(self.drop(f)).squeeze(1)
+            p = (f.flatten(2).float() * w).sum(-1)                   # (B, 768)
+            if self.pool == "avgmax_attn":                           # avg, max, attn: all fp32
+                p = torch.cat([f.mean((2, 3)).float(), f.amax((2, 3)).float(), p], dim=1)
+        return self.head(self.drop(p)).squeeze(1)
 
     def layer_id(self, name: str) -> int:
         """Depth of a backbone parameter: features.0 stem 0, features.1 stage 1, features.2-3 2, ..."""
