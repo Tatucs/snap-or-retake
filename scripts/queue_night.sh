@@ -5,11 +5,10 @@
 # Results: models/<name>/oof.txt, full output in models/<name>/train.log.
 # About 2 h per config on the RTX 3060 at 1024 px.
 names=(
-  convnext_tiny_headlr1.8e-03   # step 13 + head lr 1.8e-3, backbone 1.8e-4
-  convnext_tiny_rgb             # step 13 + RGB input
-  convnext_tiny_attnpool        # step 13 + attention pooling
-  convnext_tiny_ema             # step 13 + weight EMA 0.99
-  convnext_tiny_dp02            # step 13 + drop path 0.2
+  convnext_tiny_headlr_dp02         # step 16 + drop path 0.1 -> 0.2
+  convnext_tiny_headlr_avgmaxattn   # step 16 + avg + max + attention pooling (attn at the head lr)
+  convnext_tiny_headlr_llrd         # step 16 + layer-wise lr decay 0.75
+  convnext_tiny_headlr_in22k        # step 16 with ImageNet-22k pretrained weights (timm)
 )
 for n in "${names[@]}"; do
   mkdir -p "models/$n"
