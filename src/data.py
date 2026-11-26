@@ -99,16 +99,19 @@ class Photos(Dataset):
 
     With `augment`, each photograph is mirrored left-right with probability
     1/2 and shifted by up to `max_shift` px (lab 4's "safe" augmentation).
+    `vflip` adds an up-down mirror with probability 1/2 as well (together with
+    the left-right one this includes the 180 degree rotation); a mirror moves
+    the pixels without changing their sharpness, noise or exposure.
     Nothing else: brightness, contrast and blur are what the label measures,
     so changing them would make a training example with the wrong label.
     """
 
     def __init__(self, paths, targets=None, size: int = 768, augment: bool = False,
-                 max_shift: int = 16, channels: int = 1):
+                 max_shift: int = 16, channels: int = 1, vflip: bool = False):
         self.paths = list(paths)
         self.channels = channels
         self.targets = None if targets is None else np.asarray(targets, np.float32)
-        self.size, self.augment, self.max_shift = size, augment, max_shift
+        self.size, self.augment, self.max_shift, self.vflip = size, augment, max_shift, vflip
 
     def __len__(self) -> int:
         return len(self.paths)
@@ -118,6 +121,8 @@ class Photos(Dataset):
         if self.augment:
             if np.random.rand() < 0.5:
                 x = x[:, ::-1]
+            if self.vflip and np.random.rand() < 0.5:
+                x = x[::-1]
             s = self.max_shift
             if s:
                 pad = np.pad(x, ((s, s), (s, s)) + ((0, 0),) * (x.ndim - 2), constant_values=GREY)

@@ -115,7 +115,7 @@ def make_loader(cfg: dict, rows: pd.DataFrame, augment: bool,
     d, t = cfg["data"], cfg["train"]
     ds = Photos([cache_path(cfg, "train", i) for i in rows["image_id"]], rows[TARGET],
                 size=d["image_size"], augment=augment, max_shift=t["max_shift"],
-                channels=channels(cfg))
+                channels=channels(cfg), vflip=bool(t.get("vflip", False)))   # missing: no up-down mirror
     g = torch.Generator().manual_seed(cfg["seed"])
     return DataLoader(ds, batch_size=batch_size or t["batch_size"], shuffle=augment, drop_last=augment,
                       num_workers=t["num_workers"], pin_memory=True, generator=g,
