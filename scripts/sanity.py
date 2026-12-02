@@ -26,6 +26,13 @@ It uses the network (src/model.py), the loss and the prediction (src/loss.py)
 and the image size of the config, on photographs from the resize cache (run
 src.prepare first). It
 exits with 1 if a check fails, so it can stop a long job before it starts.
+
+The batch of --n photographs goes through the network in micro-batches of
+--micro-batch (default 8, what the queues train with), so it fits the GPU the
+way training does. A training step accumulates the micro-batch gradients,
+each weighted by its share of the batch: the same step as on the whole batch
+(exactly so for the LayerNorm ConvNeXts; BatchNorm sees micro-batches, as in
+train.py).
 """
 from __future__ import annotations
 
@@ -64,26 +71,40 @@ def fresh(cfg: dict, prior: float, x: torch.Tensor, dev: torch.device) -> torch.
     return model.to(dev)
 
 
+def forward_eval(model, x, micro: int, amp: bool, dev) -> torch.Tensor:
+    """The logits of the whole batch, in eval mode and without gradients, `micro` photographs at a time."""
+    model.eval()
+    with torch.no_grad(), autocast(dev, amp):
+        return torch.cat([model(xb) for xb in x.split(micro)])
+
+
 def train_steps(model, x, y, steps: int, lr: float, amp: bool, dev,
                 backbone_lr: float | None = None, layer_decay: float | None = None,
-                attn_head_lr: bool = False) -> list[float]:
+                attn_head_lr: bool = False, micro: int | None = None) -> list[float]:
     """Train on this one batch only: AdamW, no weight decay, no schedule; the loss before every step.
 
     The head trains at `lr` and the rest at `backbone_lr` (None: `lr` too),
     with the config's layer-wise decay and attention conv rate, through the
-    same parameter groups as train.py.
+    same parameter groups as train.py. Each step accumulates the gradients of
+    micro-batches of `micro` photographs (None: the whole batch at once), each
+    loss weighted by its share of the batch, so the step and the reported
+    loss are those of the whole batch.
     """
     model.train()
     opt = torch.optim.AdamW(param_groups(model, 0.0, lr, backbone_lr, layer_decay, attn_head_lr))
+    micro = micro or len(x)
     losses = []
     for _ in range(steps):
-        with autocast(dev, amp):
-            logit = model(x)
-        loss = loss_fn(logit, y)
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        total = 0.0
+        for xb, yb in zip(x.split(micro), y.split(micro), strict=True):
+            with autocast(dev, amp):
+                logit = model(xb)
+            loss = loss_fn(logit, yb) * (len(xb) / len(x))
+            loss.backward()
+            total += loss.item()
         opt.step()
-        losses.append(loss.item())
+        losses.append(total)
     return losses
 
 
@@ -91,12 +112,18 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Checks before training")
     ap.add_argument("--config", default=None)
     ap.add_argument("--n", type=int, default=16, help="photographs in the batch")
+    ap.add_argument("--micro-batch", type=int, default=8,
+                    help="photographs per forward pass (default 8, as the queues train); "
+                         "gradients are accumulated over the batch")
     ap.add_argument("--steps", type=int, default=100, help="steps of the overfitting check")
     ap.add_argument("--lr", type=float, default=None,
                     help="head learning rate of the overfitting check (default: the config's train.lr); "
                          "a train.backbone_lr is scaled by the same factor")
     a = ap.parse_args()
 
+    if a.micro_batch < 1:
+        ap.error(f"--micro-batch must be positive, got {a.micro_batch}")
+    micro = min(a.micro_batch, a.n)
     cfg = load_config(a.config) if a.config else load_config()
     amp = cfg["train"]["amp"]
     cfg_lr = float(cfg["train"]["lr"])
@@ -114,7 +141,7 @@ def main() -> None:
     seed_everything(cfg["seed"])
     x, y, prior = one_batch(cfg, a.n)
     x, y = x.to(dev), y.to(dev)
-    print(f"{a.n} photographs at {cfg['data']['image_size']} px, on {dev.type}")
+    print(f"{a.n} photographs at {cfg['data']['image_size']} px in micro-batches of {micro}, on {dev.type}")
     failed = []
 
     def report(ok: bool, check: str, detail: str) -> None:
@@ -124,9 +151,7 @@ def main() -> None:
 
     # 1. One forward pass, in eval mode as predict.py runs it.
     model = fresh(cfg, prior, x, dev)
-    model.eval()
-    with torch.no_grad(), autocast(dev, amp):
-        out = model(x)
+    out = forward_eval(model, x, micro, amp, dev)
     p = to_prediction(out)
     report(out.shape == (a.n,) and bool(torch.isfinite(out).all()) and float(p.min()) >= 0 and float(p.max()) <= 1,
            "one forward pass", f"output shape {tuple(out.shape)}, predictions {float(p.min()):.3f} to {float(p.max()):.3f}")
@@ -140,7 +165,7 @@ def main() -> None:
 
     # 3. Overfit one batch.
     start = time.time()
-    losses = train_steps(model, x, y, a.steps, lr, amp, dev, backbone_lr, layer_decay, attn_head_lr)
+    losses = train_steps(model, x, y, a.steps, lr, amp, dev, backbone_lr, layer_decay, attn_head_lr, micro)
     report(losses[-1] < 1e-3, "overfit one batch",
            f"loss {losses[0]:.4f} -> {losses[-1]:.5f} in {a.steps} steps at {lr_text}, {time.time() - start:.0f} s "
            f"(should end below 0.001)")
@@ -150,7 +175,7 @@ def main() -> None:
     for _ in range(2):
         seed_everything(cfg["seed"])
         runs.append(train_steps(fresh(cfg, prior, x, dev), x, y, 5, lr, amp, dev, backbone_lr, layer_decay,
-                                attn_head_lr))
+                                attn_head_lr, micro))
     gap = float(np.max(np.abs(np.subtract(*runs))))
     tol = 1e-6 if dev.type == "cpu" else 1e-4     # a GPU may add up in a different order between runs
     report(gap <= tol, "the same seed twice", f"largest difference of the losses {gap:.2e} (tolerance {tol:.0e})")
