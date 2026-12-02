@@ -214,6 +214,15 @@ class ConvNeXtTinyReg(nn.Module):
     max where the attention looks in the wrong place (step 18, fold 2).
     Both defaults reproduce every earlier checkpoint.
 
+    `taps` (multi-level head, default none) also pools stages 1-3, not only
+    stage 4: for each stage k in `taps`, the avg and max over the positions of
+    that stage's output after the pretrained LayerNorm that opens the next
+    downsampling (`features[2k][0]`: 96, 192, 384 channels at stride 4, 8, 16)
+    are appended to the head's input. Early stages keep the stroke-level
+    detail (blur, noise, JPEG damage) that ImageNet training makes the last
+    stage ignore; the pretrained norm puts every stage on a comparable scale,
+    and no parameter is added except the wider head.
+
     `layer_id` gives each backbone parameter its depth for layer-wise
     learning-rate decay (src/optim.py): 0 the stem, 1-4 the stages, each with
     the downsampling in front of it, the final norm (and `attn`, when it is
@@ -222,6 +231,7 @@ class ConvNeXtTinyReg(nn.Module):
 
     num_layers = 4
     POOLS = {"avgmax": 2, "attn": 1, "avgmax_attn": 3}   # pooled vectors of 768 each
+    TAP_WIDTHS = {1: 96, 2: 192, 3: 384}                 # stage k's channels, normed at features[2k][0]
 
     IMAGENET_GREY_MEAN = 0.449
     IMAGENET_GREY_STD = 0.226
@@ -230,12 +240,15 @@ class ConvNeXtTinyReg(nn.Module):
 
     def __init__(self, pretrained: bool = True, dropout: float = 0.0, drop_path: float = 0.1,
                  grad_checkpoint: bool = False, prior: float = 0.5, in_chans: int = 1,
-                 pool: str = "avgmax"):
+                 pool: str = "avgmax", taps=()):
         super().__init__()
         from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
 
         if pool not in self.POOLS:
             raise ValueError(f"model.pool must be one of {sorted(self.POOLS)}, got {pool!r}")
+        taps = tuple(int(k) for k in taps)
+        if any(k not in self.TAP_WIDTHS for k in taps) or list(taps) != sorted(set(taps)):
+            raise ValueError(f"model.taps must be increasing stages from {sorted(self.TAP_WIDTHS)}, got {list(taps)}")
         net = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None,
                             stochastic_depth_prob=drop_path)
         if in_chans == 1:
@@ -259,7 +272,9 @@ class ConvNeXtTinyReg(nn.Module):
             self.attn = nn.Conv2d(768, 1, 1)           # one score per position
             nn.init.zeros_(self.attn.weight)
             nn.init.zeros_(self.attn.bias)
-        self.head = nn.Linear(self.POOLS[pool] * 768, 1)
+        self.taps = taps
+        self._tap_parts = {2 * k for k in taps}        # indices in `features` of the tapped downsamplings
+        self.head = nn.Linear(self.POOLS[pool] * 768 + sum(2 * self.TAP_WIDTHS[k] for k in taps), 1)
         self.grad_checkpoint = grad_checkpoint
         self.register_buffer("in_mean", mean)
         self.register_buffer("in_std", std)
@@ -274,8 +289,16 @@ class ConvNeXtTinyReg(nn.Module):
         # Even entries of `features` are the stem and the downsamplings (run as
         # they are); odd entries are the stages, checkpointed block by block.
         on = self.grad_checkpoint and self.training
+        taps = []
         for i, part in enumerate(self.features):
-            x = run_segments(list(part), x, on) if i % 2 else part(x)
+            if i % 2:
+                x = run_segments(list(part), x, on)
+            elif i in self._tap_parts:                 # (LayerNorm2d, Conv2d): keep the normed map
+                x = part[0](x)
+                taps.append(x)
+                x = part[1](x)
+            else:
+                x = part(x)
         f = self.norm(x)
         if self.pool == "avgmax":
             p = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
@@ -285,6 +308,9 @@ class ConvNeXtTinyReg(nn.Module):
             p = (f.flatten(2).float() * w).sum(-1)                   # (B, 768)
             if self.pool == "avgmax_attn":                           # avg, max, attn: all fp32
                 p = torch.cat([f.mean((2, 3)).float(), f.amax((2, 3)).float(), p], dim=1)
+        if taps:                                                     # stage 1..3 avg and max, fp32
+            p = torch.cat([p.float()] + [v for t in taps
+                                         for v in (t.float().mean((2, 3)), t.float().amax((2, 3)))], dim=1)
         return self.head(self.drop(p)).squeeze(1)
 
     def layer_id(self, name: str) -> int:
@@ -391,6 +417,8 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -
     # grad_checkpoint (activation checkpointing) changes memory and speed, not
     # the result; a missing key (every older config and checkpoint) means off.
     gc = bool(m.get("grad_checkpoint", False))
+    if m.get("taps") and arch != "convnext_tiny":
+        raise ValueError(f"model.taps (multi-level head) is implemented for convnext_tiny only, not {arch!r}")
     if arch == "smallcnn":
         return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior, gc)
     if arch == "resnet18":
@@ -398,10 +426,11 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -
         return ResNet18Reg(use_pretrained, m.get("dropout", 0.0), prior, gc)
     if arch == "convnext_tiny":
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
-        # data.channels and model.pool are missing in configs before step 16: grey, avg + max
+        # data.channels and model.pool are missing in configs before step 16: grey, avg + max;
+        # model.taps (multi-level head) is missing before it: the last stage only
         return ConvNeXtTinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
                                gc, prior, int(cfg["data"].get("channels", 1)),
-                               m.get("pool", "avgmax"))
+                               m.get("pool", "avgmax"), m.get("taps") or ())
     if arch in ("convnextv2_tiny", "convnext_tiny_in22k"):
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
         cls = ConvNeXtV2TinyReg if arch == "convnextv2_tiny" else ConvNeXtTinyIn22kReg
