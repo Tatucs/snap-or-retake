@@ -18,6 +18,9 @@ seconds (a minute or two on a CPU) and rules out a family of causes:
      and more data will not fix it;
   4. the same seed twice: two short runs from the same seed give the same
      losses, or no comparison between two of your runs means anything.
+  5. (configs with a `pseudo` section only) the pseudo-labels: every fold's
+     file loads and matches the config's teachers, every test photograph is in
+     the resize cache, and the weighted loss with weights 1 equals the plain one.
 
 It uses the network (src/model.py), the loss and the prediction (src/loss.py)
 and the image size of the config, on photographs from the resize cache (run
@@ -34,7 +37,7 @@ import numpy as np
 import torch
 
 from src.config import autocast, device, load_config, seed_everything
-from src.data import TARGET, Photos, cache_path, channels, train_table
+from src.data import TARGET, Photos, cache_path, channels, pseudo_table, train_table
 from src.loss import loss_fn, to_prediction
 from src.model import build_model
 from src.optim import param_groups
@@ -151,6 +154,18 @@ def main() -> None:
     gap = float(np.max(np.abs(np.subtract(*runs))))
     tol = 1e-6 if dev.type == "cpu" else 1e-4     # a GPU may add up in a different order between runs
     report(gap <= tol, "the same seed twice", f"largest difference of the losses {gap:.2e} (tolerance {tol:.0e})")
+
+    # 5. Pseudo-labels (only for a config with a `pseudo` section).
+    if cfg.get("pseudo"):
+        tables = {k: pseudo_table(cfg, k) for k in ("0", "1", "2", "3", "all")}
+        n_missing = sum(not cache_path(cfg, "test", i).exists() for i in tables["0"]["image_id"])
+        with torch.no_grad():
+            plain = float(loss_fn(out, y))
+            weighted = float(loss_fn(out, y, torch.ones_like(y)))
+        report(n_missing == 0 and abs(plain - weighted) <= 1e-6, "pseudo-labels",
+               f"{len(tables['0'])} test photographs per fold, label means "
+               + ", ".join(f"{k} {float(v[TARGET].mean()):.4f}" for k, v in tables.items())
+               + f"; {n_missing} not in the resize cache; weighted loss {weighted:.6f} vs plain {plain:.6f}")
 
     print("all checks passed" if not failed else f"{len(failed)} failed: {', '.join(failed)}")
     sys.exit(1 if failed else 0)
