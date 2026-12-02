@@ -100,9 +100,35 @@ def channels(cfg: dict) -> int:
     return c
 
 
-def letterbox(path: Path, size: int, channels: int = 1) -> np.ndarray:
-    """The photograph as uint8 (size, size) grey or (size, size, 3) RGB, long side scaled
-    to `size`, centred on mid-grey.
+def canvas_shape(size) -> tuple[int, int]:
+    """`data.image_size` as (height, width): an int is a square (every config before
+    the aspect-preserving canvas), a [height, width] pair a rectangle."""
+    if isinstance(size, (int, np.integer)):
+        return int(size), int(size)
+    h, w = (int(v) for v in size)
+    if h < 1 or w < 1:
+        raise ValueError(f"data.image_size must be positive, got {size!r}")
+    return h, w
+
+
+def size_tag(size) -> str:
+    """`data.image_size` in run names: '1024' for a square, as before, '1184x896' for [1184, 896]."""
+    h, w = canvas_shape(size)
+    return str(h) if isinstance(size, (int, np.integer)) else f"{h}x{w}"
+
+
+def letterbox(path: Path, size, channels: int = 1) -> np.ndarray:
+    """The photograph as uint8 (H, W) grey or (H, W, 3) RGB, centred on mid-grey.
+
+    `size` is an int (a size x size square, the long side scaled to `size`) or
+    a [height, width] pair (data.canvas_shape). On a non-square canvas a
+    photograph whose orientation differs from the canvas's (a landscape photo
+    on a portrait canvas) is first turned 90 degrees clockwise, always the same
+    way, so its long side lies along the canvas's long side; it is then
+    scaled as large as fits. The turn moves pixels without changing sharpness,
+    noise or exposure, depends on this image only, and happens identically for
+    training and test photographs. A square canvas never turns anything: the
+    path every earlier config ran.
 
     Area averaging when shrinking, so that fine blur survives the resize as
     well as it can; that blur is what the label is mostly about. Grey by
@@ -112,20 +138,38 @@ def letterbox(path: Path, size: int, channels: int = 1) -> np.ndarray:
         im = cv2.cvtColor(cv2.imread(str(path), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
     else:
         im = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    if isinstance(size, (int, np.integer)):         # square: exactly the original code
+        size = int(size)
+        h, w = im.shape[:2]
+        s = size / max(h, w)
+        if s != 1.0:
+            im = cv2.resize(im, (round(w * s), round(h * s)),
+                            interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
+            h, w = im.shape[:2]
+        out = np.full((size, size) + im.shape[2:], GREY, np.uint8)
+        top, left = (size - h) // 2, (size - w) // 2
+        out[top:top + h, left:left + w] = im
+        return out
+    H, W = canvas_shape(size)
     h, w = im.shape[:2]
-    s = size / max(h, w)
+    if H != W and h != w and (h > w) != (H > W):
+        im = cv2.rotate(im, cv2.ROTATE_90_CLOCKWISE)
+        h, w = im.shape[:2]
+    s = min(H / h, W / w)
     if s != 1.0:
-        im = cv2.resize(im, (round(w * s), round(h * s)),
+        im = cv2.resize(im, (min(W, round(w * s)), min(H, round(h * s))),
                         interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_CUBIC)
         h, w = im.shape[:2]
-    out = np.full((size, size) + im.shape[2:], GREY, np.uint8)
-    top, left = (size - h) // 2, (size - w) // 2
+    out = np.full((H, W) + im.shape[2:], GREY, np.uint8)
+    top, left = (H - h) // 2, (W - w) // 2
     out[top:top + h, left:left + w] = im
     return out
 
 
 class Photos(Dataset):
-    """Photographs from the resize cache, letterboxed, as float tensors (channels, size, size) in [0, 1].
+    """Photographs from the resize cache, letterboxed, as float tensors (channels, H, W) in [0, 1].
+
+    `size` is data.image_size: an int (a square) or [height, width] (letterbox).
 
     With `augment`, each photograph is mirrored left-right with probability
     1/2 and shifted by up to `max_shift` px (lab 4's "safe" augmentation).
@@ -143,6 +187,7 @@ class Photos(Dataset):
         self.channels = channels
         self.targets = None if targets is None else np.asarray(targets, np.float32)
         self.size, self.augment, self.max_shift, self.vflip = size, augment, max_shift, vflip
+        self.height, self.width = canvas_shape(size)   # an int size: a square, as before
         # `weights` (optional, one per photograph): the loss weight, returned as a
         # third item, and `pseudo` (with weights only; missing means all False):
         # 1 for a pseudo-labelled test photograph, 0 for a labelled one, returned
@@ -173,7 +218,7 @@ class Photos(Dataset):
             if s:
                 pad = np.pad(x, ((s, s), (s, s)) + ((0, 0),) * (x.ndim - 2), constant_values=GREY)
                 dy, dx = np.random.randint(0, 2 * s + 1, size=2)
-                x = pad[dy:dy + self.size, dx:dx + self.size]
+                x = pad[dy:dy + self.height, dx:dx + self.width]
         x = np.ascontiguousarray(x)
         x = torch.from_numpy(x[None] if x.ndim == 2 else x.transpose(2, 0, 1).copy()).float().div_(255)
         y = torch.tensor(self.targets[i]) if self.targets is not None else torch.tensor(float("nan"))

@@ -39,6 +39,7 @@ import time
 import torch
 
 from src.config import autocast, load_config
+from src.data import canvas_shape, channels
 from src.loss import loss_fn
 from src.model import build_model
 
@@ -46,12 +47,12 @@ from src.model import build_model
 def measure(cfg: dict, micro: int, steps: int, warmup: int = 2) -> dict:
     """Peak memory (GiB) and images per second of `steps` training steps at micro-batch `micro`."""
     dev = torch.device("cuda")
-    t, size = cfg["train"], cfg["data"]["image_size"]
+    t, (h, w) = cfg["train"], canvas_shape(cfg["data"]["image_size"])
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
     model = build_model(cfg, prior=0.7).to(dev).train()
     opt = torch.optim.AdamW(model.parameters(), lr=1e-6)    # memory as in training: two states per weight
-    x = torch.rand(micro, 1, size, size, device=dev)
+    x = torch.rand(micro, channels(cfg), h, w, device=dev)
     y = torch.rand(micro, device=dev)
     try:
         for i in range(warmup + steps):

@@ -42,8 +42,8 @@ from torch.utils.data import DataLoader
 
 from src import tracking
 from src.config import autocast, device, load_config, seed_everything
-from src.data import (TARGET, Photos, assign_folds, cache_path, channels, pseudo_table, train_table,
-                      worker_init)
+from src.data import (TARGET, Photos, assign_folds, cache_path, channels, pseudo_table, size_tag,
+                      train_table, worker_init)
 from src.evaluate import predict, rmse
 from src.loss import loss_fn, to_prediction
 from src.model import build_model
@@ -105,7 +105,8 @@ def make_loader(cfg: dict, rows: pd.DataFrame, augment: bool,
                 batch_size: int | None = None, pseudo: pd.DataFrame | None = None) -> DataLoader:
     """A loader over the 1024 px copies written by prepare.py (run it first).
 
-    The photographs are letterboxed to image_size grey squares. Only the
+    The photographs are letterboxed to image_size (a grey square, or an
+    [H, W] canvas: data.letterbox). Only the
     training loader augments and shuffles; it also drops the last, smaller
     batch, so that every step's gradient is averaged over the same number of
     photographs. The generator seeds the shuffling, worker_init the
@@ -185,7 +186,8 @@ def main() -> None:
     # The run's name ends up in every file it writes; keep it unique if you
     # change something that is not in it (or pass another --out).
     arch = cfg["model"].get("arch", "smallcnn")
-    name = f"{arch}_{d['image_size']}_fold{a.fold}_seed{cfg['seed']}"
+    # size_tag: "1024" for a square (the names of every earlier run), "1184x896" for [H, W]
+    name = f"{arch}_{size_tag(d['image_size'])}_fold{a.fold}_seed{cfg['seed']}"
     # Weights & Biases, before the seed is set: whatever the logging does, it
     # cannot change a random number the training draws. The --out folder is
     # the group, so the four fold runs of one experiment sit together.
