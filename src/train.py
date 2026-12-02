@@ -42,9 +42,10 @@ from torch.utils.data import DataLoader
 
 from src import tracking
 from src.config import autocast, device, load_config, seed_everything
-from src.data import TARGET, Photos, assign_folds, cache_path, channels, train_table, worker_init
+from src.data import (TARGET, Photos, assign_folds, cache_path, channels, pseudo_table, train_table,
+                      worker_init)
 from src.evaluate import predict, rmse
-from src.loss import loss_fn
+from src.loss import loss_fn, to_prediction
 from src.model import build_model
 from src.optim import lr_at, param_groups
 
@@ -101,7 +102,7 @@ def split_folds(cfg: dict, fold: str) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def make_loader(cfg: dict, rows: pd.DataFrame, augment: bool,
-                batch_size: int | None = None) -> DataLoader:
+                batch_size: int | None = None, pseudo: pd.DataFrame | None = None) -> DataLoader:
     """A loader over the 1024 px copies written by prepare.py (run it first).
 
     The photographs are letterboxed to image_size grey squares. Only the
@@ -111,11 +112,24 @@ def make_loader(cfg: dict, rows: pd.DataFrame, augment: bool,
     augmentation in each worker process. `batch_size` overrides the config's,
     for micro-batches (gradient accumulation); the shuffled order does not
     depend on it, so the photographs arrive in the same sequence either way.
+    `pseudo` (optional, data.pseudo_table): test photographs with teacher
+    labels, appended after `rows`; every photograph then also carries its loss
+    weight (1 for a labelled one, pseudo.weight for a test one) and a 0/1
+    pseudo flag. Without it the
+    loader is exactly the one every earlier run used.
     """
     d, t = cfg["data"], cfg["train"]
-    ds = Photos([cache_path(cfg, "train", i) for i in rows["image_id"]], rows[TARGET],
+    paths = [cache_path(cfg, "train", i) for i in rows["image_id"]]
+    targets, weights, flags = rows[TARGET].to_numpy(), None, None
+    if pseudo is not None:
+        paths += [cache_path(cfg, "test", i) for i in pseudo["image_id"]]
+        targets = np.concatenate([targets, pseudo[TARGET].to_numpy()])
+        weights = np.concatenate([np.ones(len(rows)), np.full(len(pseudo), float(cfg["pseudo"]["weight"]))])
+        flags = np.concatenate([np.zeros(len(rows)), np.ones(len(pseudo))])
+    ds = Photos(paths, targets,
                 size=d["image_size"], augment=augment, max_shift=t["max_shift"],
-                channels=channels(cfg), vflip=bool(t.get("vflip", False)))   # missing: no up-down mirror
+                channels=channels(cfg), vflip=bool(t.get("vflip", False)),   # missing: no up-down mirror
+                weights=weights, pseudo=flags)
     g = torch.Generator().manual_seed(cfg["seed"])
     return DataLoader(ds, batch_size=batch_size or t["batch_size"], shuffle=augment, drop_last=augment,
                       num_workers=t["num_workers"], pin_memory=True, generator=g,
@@ -188,11 +202,23 @@ def main() -> None:
 
     # --- 3. Data loaders (make_loader): only the training loader augments,
     # shuffles and drops the last, smaller batch.
-    train_dl = make_loader(cfg, tr, augment=True, batch_size=micro)
+    # A `pseudo` section in the config (optional, missing means off) adds the
+    # test photographs with the fold-k teachers' labels to the training loader
+    # only; validation, the output bias and the input statistics stay on the
+    # labelled photographs of this run.
+    pseudo = pseudo_table(cfg, a.fold)
+    if pseudo is not None:
+        missing = [i for i in pseudo["image_id"] if not cache_path(cfg, "test", i).exists()]
+        if missing:
+            raise SystemExit(f"{len(missing)} test photographs are not resized yet; run python -m src.prepare first")
+        print(f"pseudo-labels: {len(pseudo)} test photographs from {cfg['pseudo']['labels']}, "
+              f"weight {float(cfg['pseudo']['weight'])}, mean label {pseudo[TARGET].mean():.4f}")
+    train_dl = make_loader(cfg, tr, augment=True, batch_size=micro, pseudo=pseudo)
     val_dl = make_loader(cfg, va, augment=False, batch_size=micro) if len(va) else None
     # Optimiser steps per epoch: as many full batches as without accumulation
     # (the leftover micro-batches of an epoch are dropped, as the last batch was).
-    steps = len(tr) // t["batch_size"]
+    # Without pseudo-labels the dataset is exactly `tr`.
+    steps = len(train_dl.dataset) // t["batch_size"]
     if accum > 1:
         print(f"gradient accumulation: {accum} micro-batches of {micro} per step")
 
@@ -230,9 +256,14 @@ def main() -> None:
     for epoch in range(1, t["epochs"] + 1):
         model.train()                               # BatchNorm uses batch statistics
         start, losses = time.time(), []
+        # With pseudo-labels: summed squared errors and counts, [labelled, pseudo]
+        sq_err, counts = torch.zeros(2, device=dev), torch.zeros(2, device=dev)
         micro_batches = itertools.islice(train_dl, steps * accum)
-        for i, (x, y) in enumerate(micro_batches):
-            x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
+        for i, batch in enumerate(micro_batches):
+            x, y = batch[0].to(dev, non_blocking=True), batch[1].to(dev, non_blocking=True)
+            # the loss weights and pseudo flags, only when pseudo-labelled photographs are mixed in
+            w = batch[2].to(dev, non_blocking=True) if len(batch) == 4 else None
+            is_pseudo = batch[3].to(dev, non_blocking=True) if len(batch) == 4 else None
             if i % accum == 0:
                 opt.zero_grad(set_to_none=True)
             # The forward pass in bfloat16 where the GPU supports it (faster,
@@ -241,7 +272,15 @@ def main() -> None:
                 logit = model(x)
             # MSE on the sigmoid of the logit (src/loss.py): the prediction
             # stays in [0, 1] like the label, the loss is the square of the metric.
-            loss = loss_fn(logit, y)
+            # With pseudo-labels the loss mixes labelled and weighted
+            # pseudo-labelled photographs; train_rmse below does not.
+            loss = loss_fn(logit, y, w)
+            if is_pseudo is not None:
+                # Unweighted, per kind, outside the graph: logging only.
+                with torch.no_grad():
+                    se = (to_prediction(logit) - y) ** 2
+                    sq_err += torch.stack([(se * (1 - is_pseudo)).sum(), (se * is_pseudo).sum()])
+                    counts += torch.stack([(1 - is_pseudo).sum(), is_pseudo.sum()])
             # Divided by `accum`, the summed micro-batch gradients are the mean
             # over the whole batch, as without accumulation: same learning rate.
             (loss / accum).backward()
@@ -258,8 +297,17 @@ def main() -> None:
         # train_rmse is measured on augmented photographs while the weights were
         # still changing, so it is only a rough guide; val_rmse (fold runs) is
         # computed after the epoch on every photograph of the held-out fold.
-        row = {"epoch": epoch, "train_rmse": math.sqrt(np.mean(losses)),
-               "seconds": round(time.time() - start)}
+        # With pseudo-labels, train_rmse counts the labelled photographs only
+        # (against their true labels, comparable with runs without), and
+        # train_pseudo_rmse the test photographs (unweighted, against the
+        # teachers' labels): how closely the student follows the teachers.
+        if pseudo is None:
+            row = {"epoch": epoch, "train_rmse": math.sqrt(np.mean(losses))}
+        else:
+            s, c = sq_err.tolist(), counts.tolist()
+            row = {"epoch": epoch, "train_rmse": math.sqrt(s[0] / c[0]),
+                   "train_pseudo_rmse": math.sqrt(s[1] / c[1])}
+        row["seconds"] = round(time.time() - start)
         if val_dl is not None:
             row["val_rmse"] = rmse(va[TARGET], predict(net, val_dl, t["amp"]))
         log.append(row)

@@ -6,6 +6,7 @@ would not show in the validation score and would show on the leaderboard.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import cv2
@@ -27,6 +28,35 @@ def train_table(cfg: dict) -> pd.DataFrame:
 
 def test_table(cfg: dict) -> pd.DataFrame:
     return pd.read_csv(Path(cfg["data"]["raw"]) / "sample_submission.csv")[["image_id"]]
+
+
+def pseudo_table(cfg: dict, fold: str) -> pd.DataFrame | None:
+    """The pseudo-labelled test photographs of one run (image_id, usability), or None.
+
+    Only when the config has a `pseudo` section. The labels of fold k come from
+    the teachers' fold-k checkpoints (scripts/pseudo_label.py), which never saw
+    fold k; `fold` 'all' reads foldall.csv. Stops if the labels folder was made
+    from other teachers than the config names, or if a file is incomplete.
+    """
+    p = cfg.get("pseudo")
+    if not p:
+        return None
+    d = Path(p["labels"])
+    man = d / "manifest.json"
+    if not man.exists():
+        raise SystemExit(f"{man} is missing: run scripts/pseudo_label.py --config <this config> first")
+    made_from = json.loads(man.read_text(encoding="utf-8"))["teachers"]
+    wanted = [Path(t).as_posix() for t in p["teachers"]]
+    if made_from != wanted:
+        raise SystemExit(f"{d} was made from {made_from}, the config names {wanted}")
+    df = pd.read_csv(d / f"fold{fold}.csv")[["image_id", TARGET]]
+    ids = test_table(cfg)["image_id"]
+    if not df["image_id"].equals(ids):
+        raise SystemExit(f"{d / f'fold{fold}.csv'}: image_ids differ from sample_submission.csv")
+    y = df[TARGET].to_numpy()
+    if not (np.isfinite(y).all() and y.min() >= 0 and y.max() <= 1):
+        raise SystemExit(f"{d / f'fold{fold}.csv'}: labels not finite or outside [0, 1]")
+    return df
 
 
 def assign_folds(df: pd.DataFrame, column: str, n_folds: int) -> np.ndarray:
@@ -107,11 +137,27 @@ class Photos(Dataset):
     """
 
     def __init__(self, paths, targets=None, size: int = 768, augment: bool = False,
-                 max_shift: int = 16, channels: int = 1, vflip: bool = False):
+                 max_shift: int = 16, channels: int = 1, vflip: bool = False, weights=None,
+                 pseudo=None):
         self.paths = list(paths)
         self.channels = channels
         self.targets = None if targets is None else np.asarray(targets, np.float32)
         self.size, self.augment, self.max_shift, self.vflip = size, augment, max_shift, vflip
+        # `weights` (optional, one per photograph): the loss weight, returned as a
+        # third item, and `pseudo` (with weights only; missing means all False):
+        # 1 for a pseudo-labelled test photograph, 0 for a labelled one, returned
+        # as a fourth, so train.py can report the two kinds apart (the weight
+        # cannot tell them apart when pseudo.weight is 1). Missing weights:
+        # (x, y) only, as every run before pseudo-labelling.
+        self.weights = None if weights is None else np.asarray(weights, np.float32)
+        if self.weights is not None and len(self.weights) != len(self.paths):
+            raise ValueError(f"{len(self.weights)} weights for {len(self.paths)} photographs")
+        if pseudo is not None and self.weights is None:
+            raise ValueError("pseudo flags need weights")
+        self.pseudo = (None if self.weights is None else
+                       np.zeros(len(self.paths), np.float32) if pseudo is None else np.asarray(pseudo, np.float32))
+        if self.pseudo is not None and len(self.pseudo) != len(self.paths):
+            raise ValueError(f"{len(self.pseudo)} pseudo flags for {len(self.paths)} photographs")
 
     def __len__(self) -> int:
         return len(self.paths)
@@ -131,6 +177,8 @@ class Photos(Dataset):
         x = np.ascontiguousarray(x)
         x = torch.from_numpy(x[None] if x.ndim == 2 else x.transpose(2, 0, 1).copy()).float().div_(255)
         y = torch.tensor(self.targets[i]) if self.targets is not None else torch.tensor(float("nan"))
+        if self.weights is not None:
+            return x, y, torch.tensor(self.weights[i]), torch.tensor(self.pseudo[i])
         return x, y
 
 

@@ -20,6 +20,15 @@ def to_prediction(out: torch.Tensor) -> torch.Tensor:
     return torch.sigmoid(out.float())
 
 
-def loss_fn(out: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """MSE of the prediction against the label: the loss is the square of the metric (RMSE)."""
-    return nn.functional.mse_loss(to_prediction(out), y)
+def loss_fn(out: torch.Tensor, y: torch.Tensor, w: torch.Tensor | None = None) -> torch.Tensor:
+    """MSE of the prediction against the label: the loss is the square of the metric (RMSE).
+
+    `w` (optional): one weight per photograph, for pseudo-labelled test
+    photographs that should count less than labelled ones. The weighted squared
+    errors are averaged over the photographs (not divided by the sum of the
+    weights), so gradient accumulation stays exact whatever the micro-batch.
+    Without `w` this is exactly the plain MSE every earlier run trained with.
+    """
+    if w is None:
+        return nn.functional.mse_loss(to_prediction(out), y)
+    return (w.float() * (to_prediction(out) - y) ** 2).mean()
