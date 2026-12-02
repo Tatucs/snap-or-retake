@@ -11,12 +11,11 @@ if [ $# -gt 0 ]; then
   names=("$@")
 else
   names=(
-    convnext_tiny_headlr_avgmaxattn_4090
-    convnext_tiny_avgmaxattn_llrd
-    convnext_tiny_avgmaxattn_vflip
-    convnext_tiny_avgmaxattn_drop03
-    convnext_tiny_avgmaxattn_wd001
-    convnext_tiny_avgmaxattn_wd02
+    convnext_tiny_avgmaxattn_llrd_wd001
+    convnext_tiny_avgmaxattn_llrd_taps
+    convnext_tiny_avgmaxattn_llrd_aspect
+    convnext_tiny_avgmaxattn_pseudoens
+    convnext_tiny_avgmaxattn_pseudoens_w05
   )
 fi
 
