@@ -78,7 +78,19 @@ def assign_folds(df: pd.DataFrame, column: str, n_folds: int) -> np.ndarray:
 
 # ------------------------------------------------------------------ images
 
+NATIVE = "native"   # data.cache_size: read the released photographs themselves, no resized copy
+
+
 def cache_path(cfg: dict, split: str, image_id: str) -> Path:
+    """Where the loader reads photograph `image_id` of `split` ('train' or 'test').
+
+    `data.cache_size` an int (every config before full resolution): the copy
+    that prepare.py resized to that long side, in data.work. 'native': the
+    released photograph in data.raw itself (long side 2048 px), so nothing is
+    resized or JPEG-compressed a second time before letterbox.
+    """
+    if cfg["data"]["cache_size"] == NATIVE:
+        return Path(cfg["data"]["raw"]) / split / f"{image_id}.jpg"
     return Path(cfg["data"]["work"]) / f"{split}_{cfg['data']['cache_size']}" / f"{image_id}.jpg"
 
 

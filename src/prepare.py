@@ -2,7 +2,8 @@
 
 Decoding a 2048 px JPEG costs more than the network's forward pass at 768 px,
 so training reads smaller copies. Training and test photographs go through the
-same function. Idempotent: files already there are skipped.
+same function. Idempotent: files already there are skipped. A config with
+`cache_size: native` reads the released photographs directly: nothing to do.
 
     python -m src.prepare
 """
@@ -13,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from src.config import load_config
-from src.data import cache_path, resize_photo, test_table, train_table
+from src.data import NATIVE, cache_path, resize_photo, test_table, train_table
 
 
 def main() -> None:
@@ -30,6 +31,9 @@ def main() -> None:
         if missing:
             raise SystemExit(f"{len(missing)} {split} photographs are missing from {raw / split}, "
                              f"e.g. {missing[0]}.jpg")
+        if size == NATIVE:                  # the loader reads data/raw itself (data.cache_path)
+            print(f"{split}: {len(df)} photographs, cache_size native: nothing to resize")
+            continue
         todo = [(raw / split / f"{i}.jpg", cache_path(cfg, split, i), size)
                 for i in df["image_id"] if not cache_path(cfg, split, i).exists()]
         print(f"{split}: {len(df)} photographs, {len(todo)} to resize")
