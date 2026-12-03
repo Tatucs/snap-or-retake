@@ -1,0 +1,37 @@
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: native             # step 25 at 3/4 resolution, area-downscaled from the released 2048 px photographs
+  image_size: [1536, 1184]       # [H, W] canvas, landscape photos turned 90 deg: every photo with a 2048 px long side
+                                 # (widths up to 1542) at exactly 0.75 scale; 1.7x the pixels of 1024^2; the trend
+                                 # point between 1024 and 2048; divisible by 32 (ConvNeXt)
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: convnext_tiny            # torchvision ConvNeXt-Tiny, LayerNorm: micro-batching is exact
+  pretrained: true               # torchvision ImageNet weights; only training downloads them
+  dropout: 0.0
+  drop_path: 0.1                 # stochastic depth, torchvision default for Tiny
+  pool: avgmax_attn              # avg + max + attention pooling (3 x 768)
+  grad_checkpoint: true          # recompute block activations in backward: fits 1024 px on 6 GB
+
+train:
+  epochs: 12
+  batch_size: 32
+  lr: 1.8e-03                    # head (model.head) peak rate: 10x the backbone; the new Linear can take larger steps
+  backbone_lr: 1.8e-04           # everything else, as in step 13 (step 15: 3.1e-4 for all was worse)
+  attn_head_lr: true             # the attention conv (model.attn) trains at the head lr, as step 22 ran
+  layer_decay: 0.75              # backbone lr x 0.75 per stage below the last (stage 4 at backbone_lr)
+  weight_decay: 0.05             # AdamW, on weights only; biases and norms get none
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: true                      # bfloat16 on a GPU that supports it, ignored elsewhere
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off
