@@ -6,11 +6,10 @@
 # An entry is "out_folder" (config = configs/<out_folder>.yaml) or "out_folder:config".
 # A config with a pseudo section is skipped if its label files are missing.
 names=(
-  convnext_tiny_avgmaxattn_llrd_wd001     # step 25 + weight decay 0.05 -> 0.01
-  convnext_tiny_avgmaxattn_llrd_taps      # step 25 + multi-level pooled head (B1)
-  convnext_tiny_avgmaxattn_llrd_aspect    # step 25 + aspect-preserving 1184 x 896 canvas (B2)
-  convnext_tiny_avgmaxattn_pseudoens      # step 25 + pseudo-labels, weight 1.0
-  convnext_tiny_avgmaxattn_pseudoens_w05  # step 25 + pseudo-labels, weight 0.5
+  convnext_tiny_avgmaxattn_pseudoens_w05_1536  # step 34 at [1536, 1184], native photos
+  convnext_tiny_avgmaxattn_pseudoens_w05_2048  # step 34 at [2048, 1568], native photos
+  convnext_tiny_avgmaxattn_llrd_1536
+  convnext_tiny_avgmaxattn_llrd_2048
 )
 for entry in "${names[@]}"; do
   n="${entry%%:*}"; cfg="${entry#*:}"

@@ -4,18 +4,19 @@
 # name, so a crash in one does not stop the rest. Run from the repo root (Git Bash):
 #     bash scripts/queue_predict.sh                      # the default list below
 #     bash scripts/queue_predict.sh name1 name2 ...      # any models/<name> folders
-# Predicts with --batch-size 16 (32 spills out of dedicated GPU memory at 1024 px).
+# Predicts with --batch-size 16 (32 spills out of dedicated GPU memory at 1024 px);
+# BATCH=4 bash scripts/queue_predict.sh ... sets another size (the size never changes
+# a prediction: eval mode, one photograph at a time through LayerNorm).
 # Full output per name in models/<name>/predict.log; a summary of every check is
 # printed at the end.
 if [ $# -gt 0 ]; then
   names=("$@")
 else
   names=(
-    convnext_tiny_avgmaxattn_llrd_wd001
-    convnext_tiny_avgmaxattn_llrd_taps
-    convnext_tiny_avgmaxattn_llrd_aspect
-    convnext_tiny_avgmaxattn_pseudoens
-    convnext_tiny_avgmaxattn_pseudoens_w05
+    convnext_tiny_avgmaxattn_pseudoens_w05_1536
+    convnext_tiny_avgmaxattn_pseudoens_w05_2048
+    convnext_tiny_avgmaxattn_llrd_1536
+    convnext_tiny_avgmaxattn_llrd_2048
   )
 fi
 
@@ -29,7 +30,7 @@ for n in "${names[@]}"; do
     continue
   fi
   docker compose run --rm dev bash -c "
-    python -m src.predict models/$n/*_fold?_*.pt --out submissions/$n.csv --batch-size 16 || exit 2
+    python -m src.predict models/$n/*_fold?_*.pt --out submissions/$n.csv --batch-size ${BATCH:-16} || exit 2
     python scripts/check_submission.py submissions/$n.csv" > "models/$n/predict.log" 2>&1
   rc=$?
   case $rc in
