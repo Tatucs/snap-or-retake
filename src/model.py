@@ -1,4 +1,4 @@
-"""The networks (lab 4's SmallCNN, pretrained ResNet-18, ConvNeXt-Tiny and ConvNeXt V2-Tiny), how the
+"""The networks (lab 4's SmallCNN, pretrained ResNet-18, ConvNeXt-Tiny, ConvNeXt V2-Tiny and ConvNeXt-Nano), how the
 config builds one, and how a checkpoint gives it back.
 
 The network returns a logit. Turning that into a usability prediction is the
@@ -408,6 +408,94 @@ class ConvNeXtTinyIn22kReg(ConvNeXtV2TinyReg):
     TIMM_NAME = "convnext_tiny.fb_in22k_ft_in1k"
 
 
+class ConvNeXtNanoReg(nn.Module):
+    """timm's ConvNeXt-Nano (V1 blocks, no GRN) as a one-logit regressor on grey pages.
+
+    The same block as ConvNeXt-Tiny (7x7 depthwise conv, LayerNorm, MLP, layer
+    scale, stochastic depth), but a smaller body: stages 2-2-8-2 instead of
+    3-3-9-3, widths 80..640 instead of 96..768, the MLP as 1x1 convolutions
+    (timm's conv_mlp, the same arithmetic). 15.6M parameters instead of 28.6M,
+    about half the compute. Weights: timm `convnext_nano.in12k_ft_in1k`,
+    pretrained on ImageNet-12k and fine-tuned on ImageNet-1k.
+
+    Everything else is ConvNeXtTinyReg, so that only the backbone changes: the
+    stem takes one channel (timm's `in_chans=1` sums the RGB weights), the
+    pretrained final LayerNorm is kept, the input statistics are ImageNet's
+    grey values, and `pool` gives the same heads with the same arithmetic:
+    'avgmax', 'attn' or 'avgmax_attn' (3 x 640), the attention conv zero-
+    initialised, the attention weights in fp32. `layer_id` gives the same
+    depths: stem 0, stage k with its downsampling k, norm and attn 4.
+
+    Only LayerNorm: micro-batching is exact. `drop_path` is timm's stochastic
+    depth rate, linear over the blocks from 0, as torchvision's. Grey only
+    (in_chans 1), no multi-level taps. timm is imported here, as in the other
+    timm classes; `pretrained=False` (load_checkpoint) downloads nothing.
+    """
+
+    TIMM_NAME = "convnext_nano.in12k_ft_in1k"
+    WIDTH = 640                                        # channels of the last stage
+    POOLS = {"avgmax": 2, "attn": 1, "avgmax_attn": 3}
+    IMAGENET_GREY_MEAN = 0.449
+    IMAGENET_GREY_STD = 0.226
+
+    num_layers = 4
+
+    def __init__(self, pretrained: bool = True, dropout: float = 0.0, drop_path: float = 0.1,
+                 grad_checkpoint: bool = False, prior: float = 0.5, pool: str = "avgmax"):
+        super().__init__()
+        import timm
+
+        if pool not in self.POOLS:
+            raise ValueError(f"model.pool must be one of {sorted(self.POOLS)}, got {pool!r}")
+        net = timm.create_model(self.TIMM_NAME, pretrained=pretrained, in_chans=1,
+                                drop_path_rate=drop_path)
+        if not isinstance(net.norm_pre, nn.Identity):
+            raise RuntimeError(f"{self.TIMM_NAME}: expected no norm_pre, the head norm is used instead")
+        self.stem = net.stem                           # Conv2d(1, 80, 4, stride 4), LayerNorm2d
+        self.stages = net.stages                       # 4 x (downsample, blocks)
+        self.norm = net.head.norm                      # pretrained LayerNorm2d(640)
+        self.drop = nn.Dropout(dropout)
+        self.pool = pool
+        if "attn" in pool:
+            self.attn = nn.Conv2d(self.WIDTH, 1, 1)    # one score per position
+            nn.init.zeros_(self.attn.weight)
+            nn.init.zeros_(self.attn.bias)
+        self.head = nn.Linear(self.POOLS[pool] * self.WIDTH, 1)
+        self.grad_checkpoint = grad_checkpoint
+        self.register_buffer("in_mean", torch.tensor(self.IMAGENET_GREY_MEAN))
+        self.register_buffer("in_std", torch.tensor(self.IMAGENET_GREY_STD))
+        self.fixed_input_stats = pretrained            # see ResNet18Reg
+
+        p = min(max(float(prior), 1e-3), 1 - 1e-3)
+        nn.init.normal_(self.head.weight, std=1e-3)
+        nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.stem((x - self.in_mean) / self.in_std)
+        on = self.grad_checkpoint and self.training
+        for stage in self.stages:                      # what timm's ConvNeXtStage.forward does
+            x = run_segments(list(stage.blocks), stage.downsample(x), on)
+        f = self.norm(x)
+        if self.pool == "avgmax":
+            p = torch.cat([f.mean((2, 3)), f.amax((2, 3))], dim=1)
+        else:                                          # as ConvNeXtTinyReg.forward
+            w = self.attn(f).flatten(2).float().softmax(-1)          # (B, 1, HW)
+            p = (f.flatten(2).float() * w).sum(-1)                   # (B, 640)
+            if self.pool == "avgmax_attn":                           # avg, max, attn: all fp32
+                p = torch.cat([f.mean((2, 3)).float(), f.amax((2, 3)).float(), p], dim=1)
+        return self.head(self.drop(p)).squeeze(1)
+
+    def layer_id(self, name: str) -> int:
+        """Depth of a backbone parameter: stem 0, stages.k k + 1 (with its downsampling), norm and attn 4."""
+        if name.startswith("stem."):
+            return 0
+        if name.startswith("stages."):
+            return int(name.split(".")[1]) + 1
+        if name.startswith(("norm.", "attn.")):
+            return self.num_layers
+        raise ValueError(f"no depth for parameter {name!r}")
+
+
 def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -> nn.Module:
     """The network the config describes. `pretrained=None` follows the config;
     load_checkpoint passes False, because the weights come from the checkpoint
@@ -435,6 +523,12 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
         cls = ConvNeXtV2TinyReg if arch == "convnextv2_tiny" else ConvNeXtTinyIn22kReg
         return cls(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1), gc, prior)
+    if arch == "convnext_nano":
+        use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
+        if int(cfg["data"].get("channels", 1)) != 1:
+            raise ValueError("model.arch convnext_nano takes grey input only (data.channels: 1)")
+        return ConvNeXtNanoReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
+                               gc, prior, m.get("pool", "avgmax"))
     raise ValueError(f"unknown model.arch: {arch!r}")
 
 
