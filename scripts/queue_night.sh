@@ -6,10 +6,13 @@
 # An entry is "out_folder" (config = configs/<out_folder>.yaml) or "out_folder:config".
 # A config with a pseudo section is skipped if its label files are missing.
 names=(
-  convnext_tiny_avgmaxattn_pseudoens_w05_1536  # step 34 at [1536, 1184], native photos
-  convnext_tiny_avgmaxattn_pseudoens_w05_2048  # step 34 at [2048, 1568], native photos
-  convnext_tiny_avgmaxattn_llrd_1536
-  convnext_tiny_avgmaxattn_llrd_2048
+  convnext_nano_avgmaxattn_llrd                  # step 25 with ConvNeXt-Nano
+  convnext_nano_avgmaxattn_pseudoens_w05         # step 34 with ConvNeXt-Nano
+  convnext_tiny_avgmaxattn_llrd_sq1536           # step 25 at a 1536 square, native photos
+  convnext_tiny_avgmaxattn_pseudoens_w05_sq1536  # step 34 at a 1536 square, native photos
+  convnext_tiny_avgmaxattn_llrd_sq2048           # step 25 at a 2048 square, native photos (fit_check first)
+  convnext_tiny_avgmaxattn_pseudoens_w05_sq2048  # step 34 at a 2048 square, native photos (fit_check first)
+  convnext_nano_avgmaxattn_llrd_lr3.6e-04        # Nano step 25 with lr x 0.2 (range test)
 )
 for entry in "${names[@]}"; do
   n="${entry%%:*}"; cfg="${entry#*:}"
