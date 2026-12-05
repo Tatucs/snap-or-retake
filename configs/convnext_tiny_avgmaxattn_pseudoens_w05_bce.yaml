@@ -1,0 +1,44 @@
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: 1024               # long side of the resized copies
+  image_size: 1024               # the network sees a grey square of this size, page letterboxed
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: convnext_tiny            # torchvision ConvNeXt-Tiny, LayerNorm: micro-batching is exact
+  pretrained: true               # torchvision ImageNet weights; only training downloads them
+  dropout: 0.0
+  drop_path: 0.1                 # stochastic depth, torchvision default for Tiny
+  pool: avgmax_attn              # avg + max + attention pooling (3 x 768)
+  grad_checkpoint: true          # recompute block activations in backward: fits 1024 px on 6 GB
+
+train:
+  epochs: 12
+  batch_size: 32
+  lr: 1.8e-03                    # head (model.head) peak rate: 10x the backbone; the new Linear can take larger steps
+  backbone_lr: 1.8e-04           # everything else, as in step 13 (step 15: 3.1e-4 for all was worse)
+  attn_head_lr: true             # the attention conv (model.attn) trains at the head lr, as step 22 ran
+  layer_decay: 0.75              # step 25: backbone lr x 0.75 per stage below the last (stage 4 at backbone_lr)
+  weight_decay: 0.05             # AdamW, on weights only; biases and norms get none
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: true                      # bfloat16 on a GPU that supports it, ignored elsewhere
+  num_workers: 4
+  loss: bce                      # step 34 -> BCE on the logit, soft target y (src/loss.py); prediction still the sigmoid
+
+pseudo:                          # the 1628 unlabelled test photographs as extra training data
+  labels: data/work/pseudo/ens22_23_24   # fold<k>.csv + manifest.json, from scripts/pseudo_label.py
+  teachers:                      # the fold-k student uses only the teachers' fold-k checkpoints (never saw fold k)
+    - models/convnext_tiny_headlr_avgmaxattn   # step 22
+    - models/convnext_tiny_headlr_llrd         # step 23
+    - models/convnext_tiny_headlr_in22k        # step 24  (ensemble OOF 0.1118)
+  weight: 0.5                    # loss weight of a pseudo-labelled photograph (a labelled one weighs 1)
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off
