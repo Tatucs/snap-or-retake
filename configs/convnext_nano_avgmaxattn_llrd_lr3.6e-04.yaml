@@ -1,0 +1,37 @@
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: 1024               # long side of the resized copies
+  image_size: 1024               # the network sees a grey square of this size, page letterboxed
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: convnext_nano            # step 25: ConvNeXt-Tiny -> timm ConvNeXt-Nano (V1 blocks, 2-2-8-2, widths 80..640,
+                                 # 15.6M instead of 28.6M parameters), LayerNorm: micro-batching is exact
+  pretrained: true               # timm convnext_nano.in12k_ft_in1k (ImageNet-12k, fine-tuned on -1k); only training downloads it
+  dropout: 0.0
+  drop_path: 0.1                 # stochastic depth, as the Tiny runs (timm's rate: linear 0..0.1 over the blocks)
+  pool: avgmax_attn              # avg + max + attention pooling (3 x 640)
+  grad_checkpoint: true          # recompute block activations in backward: fits 1024 px on 6 GB
+
+train:
+  epochs: 12
+  batch_size: 32
+  lr: 3.6e-04                    # Nano step 25 with lr x 0.2: range test on convnext_nano_avgmaxattn_llrd, smoothed
+                                 # minimum at head lr 1.1e-3, suggestion = minimum / 3; the 10:1 ratio is kept
+  backbone_lr: 3.6e-05           # everything else, scaled with the head lr (lr_range_test.py: keep backbone_lr / lr)
+  attn_head_lr: true             # the attention conv (model.attn) trains at the head lr, as step 22 ran
+  layer_decay: 0.75              # backbone lr x 0.75 per stage below the last (stage 4 at backbone_lr)
+  weight_decay: 0.05             # AdamW, on weights only; biases and norms get none
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: true                      # bfloat16 on a GPU that supports it, ignored elsewhere
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off
