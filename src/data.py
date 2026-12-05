@@ -6,6 +6,7 @@ would not show in the validation score and would show on the leaderboard.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -57,6 +58,51 @@ def pseudo_table(cfg: dict, fold: str) -> pd.DataFrame | None:
     if not (np.isfinite(y).all() and y.min() >= 0 and y.max() <= 1):
         raise SystemExit(f"{d / f'fold{fold}.csv'}: labels not finite or outside [0, 1]")
     return df
+
+
+def soft_table(cfg: dict) -> tuple[pd.DataFrame, dict] | None:
+    """The teachers' out-of-fold predictions for every training photograph, or None.
+
+    Only when the config has a `soft_target` section:
+
+        soft_target:
+          teachers: [models/a, models/b]   # each with exactly four *_val.csv (one per fold)
+          alpha: 0.5                       # weight of the real label: target = alpha*y + (1-alpha)*t
+
+    Returns (table, files): the table has image_id and `teacher` (the mean
+    `pred` of the teachers), one row per photograph of train.csv; `files` maps
+    every *_val.csv read to its sha256, for the checkpoint. Out-of-fold only:
+    a teacher's prediction for a photograph comes from the fold run that did
+    not train on it. In-sample predictions would be close to the label and
+    change nothing. Stops if a teacher does not cover every training
+    photograph exactly once, or if its labels differ from train.csv.
+    """
+    s = cfg.get("soft_target")
+    if not s:
+        return None
+    alpha = float(s["alpha"])
+    if not 0 <= alpha <= 1:
+        raise SystemExit(f"soft_target.alpha {alpha} is outside [0, 1]")
+    labels = train_table(cfg)[["image_id", TARGET]]
+    preds, files = [], {}
+    for t in s["teachers"]:
+        found = sorted(Path(t).glob("*_val.csv"))
+        if len(found) != 4:
+            raise SystemExit(f"{t}: expected four *_val.csv files, found {len(found)}")
+        df = pd.concat([pd.read_csv(f)[["image_id", TARGET, "pred"]] for f in found], ignore_index=True)
+        if df["image_id"].duplicated().any() or set(df["image_id"]) != set(labels["image_id"]):
+            raise SystemExit(f"{t}: its *_val.csv files do not cover every training photograph exactly once")
+        df = labels.merge(df, on="image_id", suffixes=("", "_teacher"))
+        if not np.allclose(df[TARGET], df[f"{TARGET}_teacher"], atol=1e-6):
+            raise SystemExit(f"{t}: the labels in its *_val.csv files differ from train.csv")
+        if not (np.isfinite(df["pred"]).all() and df["pred"].between(0, 1).all()):
+            raise SystemExit(f"{t}: predictions not finite or outside [0, 1]")
+        preds.append(df["pred"].to_numpy())
+        for f in found:
+            files[f.as_posix()] = hashlib.sha256(f.read_bytes()).hexdigest()
+    out = labels[["image_id"]].copy()
+    out["teacher"] = np.mean(preds, axis=0)
+    return out, files
 
 
 def assign_folds(df: pd.DataFrame, column: str, n_folds: int) -> np.ndarray:

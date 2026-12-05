@@ -43,7 +43,7 @@ from torch.utils.data import DataLoader
 from src import tracking
 from src.config import autocast, device, load_config, seed_everything
 from src.data import (TARGET, Photos, assign_folds, cache_path, channels, pseudo_table, size_tag,
-                      train_table, worker_init)
+                      soft_table, train_table, worker_init)
 from src.evaluate import predict, rmse
 from src.loss import LOSSES, loss_fn, to_prediction
 from src.model import build_model
@@ -215,7 +215,20 @@ def main() -> None:
             raise SystemExit(f"{len(missing)} test photographs are not resized yet; run python -m src.prepare first")
         print(f"pseudo-labels: {len(pseudo)} test photographs from {cfg['pseudo']['labels']}, "
               f"weight {float(cfg['pseudo']['weight'])}, mean label {pseudo[TARGET].mean():.4f}")
-    train_dl = make_loader(cfg, tr, augment=True, batch_size=micro, pseudo=pseudo)
+    # A `soft_target` section (optional, missing means off) blends every
+    # training photograph's label with the teachers' out-of-fold prediction:
+    # target = alpha * y + (1 - alpha) * t (distillation). Only the training
+    # loader gets the blend; validation, the output bias and the input
+    # statistics keep the real labels.
+    soft = soft_table(cfg)
+    fit = tr
+    if soft is not None:
+        alpha = float(cfg["soft_target"]["alpha"])
+        fit = tr.merge(soft[0], on="image_id", how="left", validate="one_to_one")
+        fit[TARGET] = alpha * fit[TARGET] + (1 - alpha) * fit["teacher"]
+        print(f"soft targets: alpha {alpha} on the label, teachers {cfg['soft_target']['teachers']}; "
+              f"teacher RMSE vs label {rmse(tr[TARGET], fit['teacher']):.4f}, mean target {fit[TARGET].mean():.4f}")
+    train_dl = make_loader(cfg, fit, augment=True, batch_size=micro, pseudo=pseudo)
     val_dl = make_loader(cfg, va, augment=False, batch_size=micro) if len(va) else None
     # Optimiser steps per epoch: as many full batches as without accumulation
     # (the leftover micro-batches of an epoch are dropped, as the last batch was).
@@ -315,6 +328,7 @@ def main() -> None:
         # (against their true labels, comparable with runs without), and
         # train_pseudo_rmse the test photographs (unweighted, against the
         # teachers' labels): how closely the student follows the teachers.
+        # With soft targets, train_rmse is against the blended training target.
         if not track:
             row = {"epoch": epoch, "train_rmse": math.sqrt(np.mean(losses))}
         else:
@@ -338,8 +352,10 @@ def main() -> None:
     # network and image size from the checkpoint alone.
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    torch.save({"config": cfg, "state_dict": net.state_dict(), "fold": a.fold},
-               out / f"{name}.pt")
+    saved = {"config": cfg, "state_dict": net.state_dict(), "fold": a.fold}
+    if soft is not None:
+        saved["soft_target_files"] = soft[1]          # every teacher *_val.csv with its sha256
+    torch.save(saved, out / f"{name}.pt")
     pd.DataFrame(log).to_csv(out / f"{name}_log.csv", index=False)
     summary = {}
     if val_dl is not None:

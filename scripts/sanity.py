@@ -21,6 +21,9 @@ seconds (a minute or two on a CPU) and rules out a family of causes:
   5. (configs with a `pseudo` section only) the pseudo-labels: every fold's
      file loads and matches the config's teachers, every test photograph is in
      the resize cache, and the weighted loss with weights 1 equals the plain one.
+  6. (configs with a `soft_target` section only) the teachers' out-of-fold
+     predictions: four *_val.csv per teacher cover every training photograph
+     once, with the labels of train.csv.
 
 Checks 2 to 5 use the config's loss (train.loss, src/loss.py); both losses
 are 0 for a perfect fit, so the overfitting limit holds for either.
@@ -47,7 +50,7 @@ import numpy as np
 import torch
 
 from src.config import autocast, device, load_config, seed_everything
-from src.data import TARGET, Photos, cache_path, channels, pseudo_table, train_table
+from src.data import TARGET, Photos, cache_path, channels, pseudo_table, soft_table, train_table
 from src.loss import loss_fn, to_prediction
 from src.model import build_model
 from src.optim import param_groups
@@ -195,6 +198,15 @@ def main() -> None:
                f"{len(tables['0'])} test photographs per fold, label means "
                + ", ".join(f"{k} {float(v[TARGET].mean()):.4f}" for k, v in tables.items())
                + f"; {n_missing} not in the resize cache; weighted loss {weighted:.6f} vs plain {plain:.6f}")
+
+    # 6. Soft targets (only for a config with a `soft_target` section); soft_table stops on a bad file.
+    if cfg.get("soft_target"):
+        table, files = soft_table(cfg)
+        labels = train_table(cfg).merge(table, on="image_id")
+        err = float(np.sqrt(np.mean((labels[TARGET] - labels["teacher"]) ** 2)))
+        report(len(labels) == len(train_table(cfg)), "soft targets",
+               f"{len(files)} *_val.csv files, {len(labels)} photographs; teacher RMSE vs label {err:.4f} "
+               f"(out-of-fold: about the teachers' OOF RMSE, far lower means in-sample predictions)")
 
     print("all checks passed" if not failed else f"{len(failed)} failed: {', '.join(failed)}")
     sys.exit(1 if failed else 0)
