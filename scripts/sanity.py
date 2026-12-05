@@ -22,6 +22,9 @@ seconds (a minute or two on a CPU) and rules out a family of causes:
      file loads and matches the config's teachers, every test photograph is in
      the resize cache, and the weighted loss with weights 1 equals the plain one.
 
+Checks 2 to 5 use the config's loss (train.loss, src/loss.py); both losses
+are 0 for a perfect fit, so the overfitting limit holds for either.
+
 It uses the network (src/model.py), the loss and the prediction (src/loss.py)
 and the image size of the config, on photographs from the resize cache (run
 src.prepare first). It
@@ -80,7 +83,7 @@ def forward_eval(model, x, micro: int, amp: bool, dev) -> torch.Tensor:
 
 def train_steps(model, x, y, steps: int, lr: float, amp: bool, dev,
                 backbone_lr: float | None = None, layer_decay: float | None = None,
-                attn_head_lr: bool = False, micro: int | None = None) -> list[float]:
+                attn_head_lr: bool = False, micro: int | None = None, kind: str = "mse") -> list[float]:
     """Train on this one batch only: AdamW, no weight decay, no schedule; the loss before every step.
 
     The head trains at `lr` and the rest at `backbone_lr` (None: `lr` too),
@@ -100,7 +103,7 @@ def train_steps(model, x, y, steps: int, lr: float, amp: bool, dev,
         for xb, yb in zip(x.split(micro), y.split(micro), strict=True):
             with autocast(dev, amp):
                 logit = model(xb)
-            loss = loss_fn(logit, yb) * (len(xb) / len(x))
+            loss = loss_fn(logit, yb, kind=kind) * (len(xb) / len(x))
             loss.backward()
             total += loss.item()
         opt.step()
@@ -137,6 +140,7 @@ def main() -> None:
     attn_head_lr = bool(cfg["train"].get("attn_head_lr", False))
     if attn_head_lr:
         lr_text += ", attn at the head lr"
+    kind = cfg["train"].get("loss", "mse")
     dev = device()
     seed_everything(cfg["seed"])
     x, y, prior = one_batch(cfg, a.n)
@@ -158,14 +162,14 @@ def main() -> None:
 
     # 2. The loss before training against the loss of predicting the training mean.
     with torch.no_grad():
-        untrained = float(loss_fn(out, y))
-    constant = float(((y - prior) ** 2).mean())
+        untrained = float(loss_fn(out, y, kind=kind))
+        constant = float(loss_fn(torch.full_like(y, float(np.log(prior / (1 - prior)))), y, kind=kind))
     report(untrained <= 1.25 * constant + 1e-4, "the loss before training",
            f"{untrained:.4f}, the training mean scores {constant:.4f} (should be close)")
 
     # 3. Overfit one batch.
     start = time.time()
-    losses = train_steps(model, x, y, a.steps, lr, amp, dev, backbone_lr, layer_decay, attn_head_lr, micro)
+    losses = train_steps(model, x, y, a.steps, lr, amp, dev, backbone_lr, layer_decay, attn_head_lr, micro, kind)
     report(losses[-1] < 1e-3, "overfit one batch",
            f"loss {losses[0]:.4f} -> {losses[-1]:.5f} in {a.steps} steps at {lr_text}, {time.time() - start:.0f} s "
            f"(should end below 0.001)")
@@ -175,7 +179,7 @@ def main() -> None:
     for _ in range(2):
         seed_everything(cfg["seed"])
         runs.append(train_steps(fresh(cfg, prior, x, dev), x, y, 5, lr, amp, dev, backbone_lr, layer_decay,
-                                attn_head_lr, micro))
+                                attn_head_lr, micro, kind))
     gap = float(np.max(np.abs(np.subtract(*runs))))
     tol = 1e-6 if dev.type == "cpu" else 1e-4     # a GPU may add up in a different order between runs
     report(gap <= tol, "the same seed twice", f"largest difference of the losses {gap:.2e} (tolerance {tol:.0e})")
@@ -185,8 +189,8 @@ def main() -> None:
         tables = {k: pseudo_table(cfg, k) for k in ("0", "1", "2", "3", "all")}
         n_missing = sum(not cache_path(cfg, "test", i).exists() for i in tables["0"]["image_id"])
         with torch.no_grad():
-            plain = float(loss_fn(out, y))
-            weighted = float(loss_fn(out, y, torch.ones_like(y)))
+            plain = float(loss_fn(out, y, kind=kind))
+            weighted = float(loss_fn(out, y, torch.ones_like(y), kind))
         report(n_missing == 0 and abs(plain - weighted) <= 1e-6, "pseudo-labels",
                f"{len(tables['0'])} test photographs per fold, label means "
                + ", ".join(f"{k} {float(v[TARGET].mean()):.4f}" for k, v in tables.items())

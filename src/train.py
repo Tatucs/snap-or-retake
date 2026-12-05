@@ -45,7 +45,7 @@ from src.config import autocast, device, load_config, seed_everything
 from src.data import (TARGET, Photos, assign_folds, cache_path, channels, pseudo_table, size_tag,
                       train_table, worker_init)
 from src.evaluate import predict, rmse
-from src.loss import loss_fn, to_prediction
+from src.loss import LOSSES, loss_fn, to_prediction
 from src.model import build_model
 from src.optim import lr_at, param_groups
 
@@ -254,6 +254,16 @@ def main() -> None:
         print(f"weight EMA: decay {float(t['ema'])}")
     net = ema.module if ema is not None else model   # the network that is validated and saved
 
+    # train.loss (optional, missing means mse): src/loss.py.
+    kind = t.get("loss", "mse")
+    if kind not in LOSSES:
+        raise SystemExit(f"train.loss {kind!r}: expected one of {LOSSES}")
+    if kind != "mse":
+        print(f"loss: {kind}")
+    # The loss value is not the squared error for every run: then train_rmse
+    # is summed from the squared errors (as with pseudo-labels).
+    track = pseudo is not None or kind != "mse"
+
     log = []
     for epoch in range(1, t["epochs"] + 1):
         model.train()                               # BatchNorm uses batch statistics
@@ -272,13 +282,15 @@ def main() -> None:
             # half the memory); the loss in full precision.
             with autocast(dev, t["amp"]):
                 logit = model(x)
-            # MSE on the sigmoid of the logit (src/loss.py): the prediction
-            # stays in [0, 1] like the label, the loss is the square of the metric.
+            # MSE on the sigmoid of the logit, or BCE on the logit (train.loss,
+            # src/loss.py); the prediction is the sigmoid either way.
             # With pseudo-labels the loss mixes labelled and weighted
             # pseudo-labelled photographs; train_rmse below does not.
-            loss = loss_fn(logit, y, w)
-            if is_pseudo is not None:
+            loss = loss_fn(logit, y, w, kind)
+            if track:
                 # Unweighted, per kind, outside the graph: logging only.
+                if is_pseudo is None:
+                    is_pseudo = torch.zeros_like(y)
                 with torch.no_grad():
                     se = (to_prediction(logit) - y) ** 2
                     sq_err += torch.stack([(se * (1 - is_pseudo)).sum(), (se * is_pseudo).sum()])
@@ -303,12 +315,13 @@ def main() -> None:
         # (against their true labels, comparable with runs without), and
         # train_pseudo_rmse the test photographs (unweighted, against the
         # teachers' labels): how closely the student follows the teachers.
-        if pseudo is None:
+        if not track:
             row = {"epoch": epoch, "train_rmse": math.sqrt(np.mean(losses))}
         else:
             s, c = sq_err.tolist(), counts.tolist()
-            row = {"epoch": epoch, "train_rmse": math.sqrt(s[0] / c[0]),
-                   "train_pseudo_rmse": math.sqrt(s[1] / c[1])}
+            row = {"epoch": epoch, "train_rmse": math.sqrt(s[0] / c[0])}
+            if pseudo is not None:
+                row["train_pseudo_rmse"] = math.sqrt(s[1] / c[1])
         row["seconds"] = round(time.time() - start)
         if val_dl is not None:
             row["val_rmse"] = rmse(va[TARGET], predict(net, val_dl, t["amp"]))
