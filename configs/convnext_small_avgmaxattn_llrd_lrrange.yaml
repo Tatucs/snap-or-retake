@@ -22,10 +22,10 @@ model:
 train:
   epochs: 12
   batch_size: 32
-  lr: FROM_RANGE_TEST            # Small step 25, head peak rate from lr_range_test.py on convnext_small_avgmaxattn_llrd
+  lr: 4.6e-04            # Small step 25, head peak rate from lr_range_test.py on convnext_small_avgmaxattn_llrd
                                  # (the printed suggestion = smoothed minimum / 3); a float, e.g. 6.0e-04. Left as text
                                  # on purpose: training stops with an error until the value is filled in
-  backbone_lr: FROM_RANGE_TEST   # lr / 10: the 10:1 ratio is kept (lr_range_test.py sweeps the head lr at this ratio)
+  backbone_lr: 4.6e-05   # lr / 10: the 10:1 ratio is kept (lr_range_test.py sweeps the head lr at this ratio)
   attn_head_lr: true             # the attention conv (model.attn) trains at the head lr, as step 22 ran
   layer_decay: 0.75              # backbone lr x 0.75 per stage below the last (stage 4 at backbone_lr)
   weight_decay: 0.05             # AdamW, on weights only; biases and norms get none

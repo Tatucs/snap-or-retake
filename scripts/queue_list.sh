@@ -11,10 +11,10 @@
 #   config       configs/<config>.yaml, when it differs from out_folder
 QUEUE=(
   # Untrained entries removed on 2026-12-08: models/not_trained_configs.md
-  "convnext_nano_avgmaxattn_llrd_lr3.6e-04        4"   # Nano step 25 with lr x 0.2 (range test)
+  "convnext_nano_avgmaxattn_llrd_lr3.6e-04        8"   # Nano step 25 with lr x 0.2 (range test)
   "convnext_small_avgmaxattn_llrd                 4"   # step 25 with ConvNeXt-Small (fit_check first, micro-batch not measured)
   "convnext_small_avgmaxattn_pseudoens_w05        4"   # step 34 with ConvNeXt-Small (fit_check first, micro-batch not measured)
-  # "convnext_small_avgmaxattn_llrd_lrrange         4"   # Small step 25 with the range-test lr: uncomment after lr/backbone_lr are filled in
+  "convnext_small_avgmaxattn_llrd_lrrange         4"   # Small step 25 with the range-test lr: uncomment after lr/backbone_lr are filled in
 )
 
 # Batch size of scripts/pseudo_label.py when a queue makes missing pseudo-labels.
