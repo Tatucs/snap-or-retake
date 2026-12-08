@@ -10,18 +10,11 @@
 #                sanity and prediction all use it. For ConvNeXt it changes only memory and speed.
 #   config       configs/<config>.yaml, when it differs from out_folder
 QUEUE=(
-  "convnext_nano_avgmaxattn_llrd                  8"   # step 25 with ConvNeXt-Nano
-  "convnext_nano_avgmaxattn_pseudoens_w05         8"   # step 34 with ConvNeXt-Nano
-  "convnext_tiny_avgmaxattn_llrd_sq1536           8"   # step 25 at a 1536 square, native photos
-  "convnext_tiny_avgmaxattn_pseudoens_w05_sq1536  8"   # step 34 at a 1536 square, native photos
-  "convnext_tiny_avgmaxattn_llrd_sq2048           8"   # step 25 at a 2048 square, native photos (fit_check first)
-  "convnext_tiny_avgmaxattn_pseudoens_w05_sq2048  8"   # step 34 at a 2048 square, native photos (fit_check first)
-  "convnext_nano_avgmaxattn_llrd_lr3.6e-04        8"   # Nano step 25 with lr x 0.2 (range test)
-  "convnext_tiny_avgmaxattn_pseudoens_w05_bce     8"   # step 34 with BCE loss (soft target y)
-  "convnext_tiny_avgmaxattn_pseudoens2_w05        8"   # step 34 with round-2 pseudo-labels (teacher: steps 33+34+37+38)
-  "convnext_tiny_avgmaxattn_pseudoens_w05_distill05 8" # step 34 with soft targets, alpha 0.5 (teacher: steps 33+34+37+38 OOF)
-  "convnext_tiny_avgmaxattn_llrd_bce              8"   # step 25 with BCE loss (soft target y)
-  "convnext_tiny_avgmaxattn_llrd_distill05        8"   # step 25 with soft targets, alpha 0.5 (teacher: steps 33+34+37+38 OOF)
+  # Untrained entries removed on 2026-12-08: models/not_trained_configs.md
+  "convnext_nano_avgmaxattn_llrd_lr3.6e-04        4"   # Nano step 25 with lr x 0.2 (range test)
+  "convnext_small_avgmaxattn_llrd                 4"   # step 25 with ConvNeXt-Small (fit_check first, micro-batch not measured)
+  "convnext_small_avgmaxattn_pseudoens_w05        4"   # step 34 with ConvNeXt-Small (fit_check first, micro-batch not measured)
+  # "convnext_small_avgmaxattn_llrd_lrrange         4"   # Small step 25 with the range-test lr: uncomment after lr/backbone_lr are filled in
 )
 
 # Batch size of scripts/pseudo_label.py when a queue makes missing pseudo-labels.
