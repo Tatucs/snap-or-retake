@@ -1,4 +1,4 @@
-"""The networks (lab 4's SmallCNN, pretrained ResNet-18, ConvNeXt-Tiny, ConvNeXt V2-Tiny and ConvNeXt-Nano), how the
+"""The networks (lab 4's SmallCNN, pretrained ResNet-18, ConvNeXt-Tiny and -Small, ConvNeXt V2-Tiny and ConvNeXt-Nano), how the
 config builds one, and how a checkpoint gives it back.
 
 The network returns a logit. Turning that into a usability prediction is the
@@ -227,9 +227,17 @@ class ConvNeXtTinyReg(nn.Module):
     learning-rate decay (src/optim.py): 0 the stem, 1-4 the stages, each with
     the downsampling in front of it, the final norm (and `attn`, when it is
     not trained at the head lr) with stage 4.
+
+    `variant="small"` builds torchvision's ConvNeXt-Small instead (ImageNet-1k
+    weights, as Tiny): the same stem, widths 96..768 and `features` layout,
+    only stage 3 has 27 blocks instead of 9 (50.2M instead of 28.6M
+    parameters, about 1.9x the compute). Everything above (pooling, taps,
+    layer_id, checkpointing) applies unchanged. The default "tiny" reproduces
+    every earlier checkpoint.
     """
 
     num_layers = 4
+    VARIANTS = ("tiny", "small")
     POOLS = {"avgmax": 2, "attn": 1, "avgmax_attn": 3}   # pooled vectors of 768 each
     TAP_WIDTHS = {1: 96, 2: 192, 3: 384}                 # stage k's channels, normed at features[2k][0]
 
@@ -240,17 +248,20 @@ class ConvNeXtTinyReg(nn.Module):
 
     def __init__(self, pretrained: bool = True, dropout: float = 0.0, drop_path: float = 0.1,
                  grad_checkpoint: bool = False, prior: float = 0.5, in_chans: int = 1,
-                 pool: str = "avgmax", taps=()):
+                 pool: str = "avgmax", taps=(), variant: str = "tiny"):
         super().__init__()
-        from torchvision.models import ConvNeXt_Tiny_Weights, convnext_tiny
+        from torchvision.models import ConvNeXt_Small_Weights, ConvNeXt_Tiny_Weights, convnext_small, convnext_tiny
 
+        if variant not in self.VARIANTS:
+            raise ValueError(f"variant must be one of {self.VARIANTS}, got {variant!r}")
         if pool not in self.POOLS:
             raise ValueError(f"model.pool must be one of {sorted(self.POOLS)}, got {pool!r}")
         taps = tuple(int(k) for k in taps)
         if any(k not in self.TAP_WIDTHS for k in taps) or list(taps) != sorted(set(taps)):
             raise ValueError(f"model.taps must be increasing stages from {sorted(self.TAP_WIDTHS)}, got {list(taps)}")
-        net = convnext_tiny(weights=ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None,
-                            stochastic_depth_prob=drop_path)
+        build, weights = ((convnext_tiny, ConvNeXt_Tiny_Weights.IMAGENET1K_V1) if variant == "tiny"
+                          else (convnext_small, ConvNeXt_Small_Weights.IMAGENET1K_V1))
+        net = build(weights=weights if pretrained else None, stochastic_depth_prob=drop_path)
         if in_chans == 1:
             old = net.features[0][0]                   # Conv2d(3, 96, 4, stride 4)
             stem = nn.Conv2d(1, old.out_channels, old.kernel_size, stride=old.stride, bias=True)
@@ -505,20 +516,21 @@ def build_model(cfg: dict, prior: float = 0.5, pretrained: bool | None = None) -
     # grad_checkpoint (activation checkpointing) changes memory and speed, not
     # the result; a missing key (every older config and checkpoint) means off.
     gc = bool(m.get("grad_checkpoint", False))
-    if m.get("taps") and arch != "convnext_tiny":
-        raise ValueError(f"model.taps (multi-level head) is implemented for convnext_tiny only, not {arch!r}")
+    if m.get("taps") and arch not in ("convnext_tiny", "convnext_small"):
+        raise ValueError(f"model.taps (multi-level head) is implemented for convnext_tiny/small only, not {arch!r}")
     if arch == "smallcnn":
         return SmallCNN(m["widths"], m["stem_stride"], m["stem_kernel"], m["dropout"], prior, gc)
     if arch == "resnet18":
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
         return ResNet18Reg(use_pretrained, m.get("dropout", 0.0), prior, gc)
-    if arch == "convnext_tiny":
+    if arch in ("convnext_tiny", "convnext_small"):
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
         # data.channels and model.pool are missing in configs before step 16: grey, avg + max;
         # model.taps (multi-level head) is missing before it: the last stage only
         return ConvNeXtTinyReg(use_pretrained, m.get("dropout", 0.0), m.get("drop_path", 0.1),
                                gc, prior, int(cfg["data"].get("channels", 1)),
-                               m.get("pool", "avgmax"), m.get("taps") or ())
+                               m.get("pool", "avgmax"), m.get("taps") or (),
+                               variant="small" if arch == "convnext_small" else "tiny")
     if arch in ("convnextv2_tiny", "convnext_tiny_in22k"):
         use_pretrained = m.get("pretrained", False) if pretrained is None else pretrained
         cls = ConvNeXtV2TinyReg if arch == "convnextv2_tiny" else ConvNeXtTinyIn22kReg
