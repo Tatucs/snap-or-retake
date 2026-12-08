@@ -1,0 +1,38 @@
+seed: 42
+
+data:
+  raw: data/raw                  # train.csv, train/, test/, sample_submission.csv
+  work: data/work/reference      # resized copies, written by prepare.py
+  cache_size: 1024               # long side of the resized copies
+  image_size: 1024               # the network sees a grey square of this size, page letterboxed
+
+split:
+  column: group_strict           # never split at random: see the README
+  n_folds: 4                     # the 6 strict units of the training set in 4 folds
+
+model:
+  arch: convnext_small           # step 25: torchvision ConvNeXt-Tiny -> ConvNeXt-Small (stage 3: 27 instead of 9 blocks,
+                                 # 49.5M instead of 27.8M parameters with our head), LayerNorm: micro-batching is exact
+  pretrained: true               # torchvision ImageNet weights; only training downloads them
+  dropout: 0.0
+  drop_path: 0.1                 # stochastic depth, as step 25 (torchvision default for Small is 0.4, a from-scratch value)
+  pool: avgmax_attn              # avg + max + attention pooling (3 x 768)
+  grad_checkpoint: true          # recompute block activations in backward (fit_check before the run)
+
+train:
+  epochs: 12
+  batch_size: 32
+  lr: FROM_RANGE_TEST            # Small step 25, head peak rate from lr_range_test.py on convnext_small_avgmaxattn_llrd
+                                 # (the printed suggestion = smoothed minimum / 3); a float, e.g. 6.0e-04. Left as text
+                                 # on purpose: training stops with an error until the value is filled in
+  backbone_lr: FROM_RANGE_TEST   # lr / 10: the 10:1 ratio is kept (lr_range_test.py sweeps the head lr at this ratio)
+  attn_head_lr: true             # the attention conv (model.attn) trains at the head lr, as step 22 ran
+  layer_decay: 0.75              # backbone lr x 0.75 per stage below the last (stage 4 at backbone_lr)
+  weight_decay: 0.05             # AdamW, on weights only; biases and norms get none
+  warmup: 0.1                    # fraction of the steps with a linearly rising learning rate
+  max_shift: 16                  # augmentation: mirror and shift only, never blur or brightness
+  amp: true                      # bfloat16 on a GPU that supports it, ignored elsewhere
+  num_workers: 4
+
+wandb:
+  project: snap-or-retake        # where train.py logs; WANDB_MODE in .env turns it offline or off
