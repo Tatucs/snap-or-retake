@@ -60,3 +60,6 @@ kaggle.json
 
 # Weights & Biases local run directory
 wandb/
+
+# Compressed checkpoints and their evaluation (scripts/compress_models.py)
+compressed_models/
