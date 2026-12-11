@@ -70,5 +70,10 @@ table, marked "no", and the next step builds on the last one that did.
 | 49 | step 25 → equal-weight ensemble of steps 25 + 42 + 43 + 46, no pseudo-labels | all step 39 members learnt from the same pseudo-labels, so they share the teacher's errors; this ensemble uses no pseudo-labels and mixes the same three ingredients as step 39 (the base model, higher-resolution versions of it, another backbone) | `configs/convnext_tiny_avgmaxattn_llrd.yaml` + `configs/convnext_tiny_avgmaxattn_llrd_sq1536.yaml` + `configs/convnext_tiny_avgmaxattn_llrd_sq2048.yaml` + `configs/convnext_small_avgmaxattn_llrd.yaml` | 0.1094 | 0.1156 | 0.1102 | 0.1061 | 0.1098 | no |
 
 
-**Selected submission:** step __, `submissions/<file>.csv`, public RMSE ____,
-checkpoint `<path or link>`.
+**Selected submission:**
+
+step 39, `submissions/ens_33_34_37_38.csv`, public RMSE 0.12358,
+checkpoint: [`submission1_step39.zip`](https://drive.google.com/file/d/1RmmtD7UHQZwVPF_mJq93wePwuT5UVof9/view?usp=sharing).
+
+step 49, `submissions/ens_25_42_43_46.csv`, public RMSE 0.12430,
+checkpoint: [`submission2_step49.zip`](https://drive.google.com/file/d/161CIaPK4dOp2VumA3cGf1ICo85IF84fN/view?usp=sharing).
