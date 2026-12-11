@@ -72,8 +72,8 @@ table, marked "no", and the next step builds on the last one that did.
 
 **Selected submission:**
 
-step 39, `submissions/ens_33_34_37_38.csv`, public RMSE 0.12358,
+step 39, `submissions/ens_33_34_37_38.csv`, public RMSE 0.12358, OOF RMSE 0.1094,
 checkpoint: [`submission1_step39.zip`](https://drive.google.com/file/d/1RmmtD7UHQZwVPF_mJq93wePwuT5UVof9/view?usp=sharing).
 
-step 49, `submissions/ens_25_42_43_46.csv`, public RMSE 0.12430,
+step 49, `submissions/ens_25_42_43_46.csv`, public RMSE 0.12430, OOF RMSE 0.1098,
 checkpoint: [`submission2_step49.zip`](https://drive.google.com/file/d/161CIaPK4dOp2VumA3cGf1ICo85IF84fN/view?usp=sharing).
