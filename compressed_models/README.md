@@ -81,3 +81,8 @@ docker compose run --rm dev python scripts/compress_summary.py                  
 
 - The study measures file size only, not inference speed.
 - Only the weights are quantized, not the activations.
+
+## References
+
+- R. Krishnamoorthi, "Quantizing deep convolutional networks for efficient inference: A whitepaper", arXiv:1806.08342, 2018.
+- M. Nagel et al., "A White Paper on Neural Network Quantization", arXiv:2106.08295, 2021.
