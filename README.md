@@ -144,3 +144,28 @@ labels):
    ```
 
 All 4 members use this one labels folder.
+
+## References
+
+Pretrained weights (ImageNet initialisation, fine-tuned on the training set):
+
+- ConvNeXt-Tiny, torchvision `ConvNeXt_Tiny_Weights.IMAGENET1K_V1`: all
+  ConvNeXt-Tiny members of both submissions, and teachers 22 and 23.
+  [torchvision docs](https://pytorch.org/vision/stable/models/generated/torchvision.models.convnext_tiny.html)
+- ConvNeXt-Small, torchvision `ConvNeXt_Small_Weights.IMAGENET1K_V1`: step 46,
+  a member of submission 2.
+  [torchvision docs](https://pytorch.org/vision/stable/models/generated/torchvision.models.convnext_small.html)
+- ConvNeXt-Tiny ImageNet-22k, timm `convnext_tiny.fb_in22k_ft_in1k`: teacher 24,
+  used only to make the pseudo-labels of submission 1.
+  [Hugging Face](https://huggingface.co/timm/convnext_tiny.fb_in22k_ft_in1k)
+- ResNet-18, torchvision `ResNet18_Weights.IMAGENET1K_V1`: earlier steps only,
+  not in the selected submissions.
+  [torchvision docs](https://pytorch.org/vision/stable/models/generated/torchvision.models.resnet18.html)
+- ConvNeXt V2-Tiny, timm `convnextv2_tiny.fcmae_ft_in22k_in1k`: earlier steps
+  only, not in the selected submissions.
+  [Hugging Face](https://huggingface.co/timm/convnextv2_tiny.fcmae_ft_in22k_in1k)
+- ConvNeXt-Nano, timm `convnext_nano.in12k_ft_in1k`: earlier steps only, not in
+  the selected submissions.
+  [Hugging Face](https://huggingface.co/timm/convnext_nano.in12k_ft_in1k)
+
+The model definitions come from the torchvision and timm libraries.
